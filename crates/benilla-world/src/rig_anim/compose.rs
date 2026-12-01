@@ -29,27 +29,45 @@ fn compose_rig_models(
     // MONKEY (perf 1115): a held rig is not re-folded this frame.
     mut rigs: Query<&mut RigPose, (Without<AnimParked>, Without<AnimHold>)>,
     mut anchors: Query<&mut Transform>,
+    // MONKEY (perf P5): the fold splits across the compute pool; the anchor seats
+    // (other entities) are applied after, in the serial loop's order.
+    par: Option<Res<crate::rig_par::RigPar>>,
+    mut seats: Local<Vec<(Entity, Transform)>>,
 ) {
-    for rig in &mut rigs {
-        if !rig.pose_dirty {
+    let par = crate::rig_par::RigPar::of(par.as_deref());
+    let mut items: Vec<_> = rigs.iter_mut().collect();
+    seats.clear();
+    crate::rig_par::run(par, &mut items, &mut seats, compose_one);
+    drop(items);
+    for (anchor, seat) in seats.drain(..) {
+        let Ok(mut t) = anchors.get_mut(anchor) else {
             continue;
-        }
-        let rig = rig.into_inner();
-        rig.compose();
-        for &(bone, anchor) in &rig.anchors {
-            let Some(m) = rig.model.get(bone as usize) else {
-                continue;
-            };
-            let Ok(mut t) = anchors.get_mut(anchor) else {
-                continue;
-            };
-            let (scale, rotation, translation) = m.to_scale_rotation_translation();
-            *t = Transform {
+        };
+        *t = seat;
+    }
+}
+
+/// One rig of [`compose_rig_models`]: the fold, and its anchors' seats pushed to `out` (bone
+/// order).
+fn compose_one(rig: &mut Mut<RigPose>, out: &mut Vec<(Entity, Transform)>) {
+    if !rig.pose_dirty {
+        return;
+    }
+    let rig: &mut RigPose = rig;
+    rig.compose();
+    for &(bone, anchor) in &rig.anchors {
+        let Some(m) = rig.model.get(bone as usize) else {
+            continue;
+        };
+        let (scale, rotation, translation) = m.to_scale_rotation_translation();
+        out.push((
+            anchor,
+            Transform {
                 translation,
                 rotation,
                 scale,
-            };
-        }
+            },
+        ));
     }
 }
 
@@ -168,6 +186,10 @@ pub fn finalize_rig_worlds(
     mut refresh: Local<Vec<Entity>>,
     mut scratch: Local<(Vec<GlobalTransform>, Vec<bool>)>,
     mut fx_roots: Local<bevy::platform::collections::HashSet<Entity>>,
+    // MONKEY (perf P5): the per-rig chain and palette math of the first pass runs
+    // ahead on the compute pool into these per-rig buffers; the writes stay serial, in order.
+    par: Option<Res<crate::rig_par::RigPar>>,
+    mut pre: Local<Vec<PreWorld>>,
 ) {
     let cam_basis = cam
         .single()
@@ -195,6 +217,11 @@ pub fn finalize_rig_worlds(
     }
     let cost_t0 = crate::rig_palette::rig_cost_enabled().then(std::time::Instant::now);
     let mut globals = worlds_params.p1();
+    let par = crate::rig_par::RigPar::of(par.as_deref());
+    let ahead = par.chunks_for(refresh.len()) > 1;
+    if ahead {
+        precompute_worlds(par, &refresh, &rigs, &globals, &ibps, cam_basis, &mut pre);
+    }
     // As in the entity pass, the re-walk does not enter a nested rig with its own billboard output.
     // MONKEY (perf P1): built on first need (only a rig with special bones or a moved seat walks
     // anchors), not for every refreshed frame.
@@ -206,7 +233,8 @@ pub fn finalize_rig_worlds(
          skin: Option<&RigSkin>,
          globals: &mut Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
          cascade: &mut Vec<Entity>,
-         root_moved: bool| {
+         root_moved: bool,
+         ahead: Option<&PreWorld>| {
             // A slot-less rig without special bones is done; the caller clears `pose_dirty`.
             if skin.is_none() && !rig.has_special && !root_moved {
                 return;
@@ -217,11 +245,25 @@ pub fn finalize_rig_worlds(
             // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
             // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
             let origin = crate::rig_palette::rebase_origin(root_g.translation());
-            let root_rel = crate::rig_palette::rebase_global(root_g, origin);
-            rig_worlds_into(rig, root_rel, cam_basis, worlds, touched);
+            // MONKEY (perf P5): the precomputed chain stands only if it was composed from this
+            // very root (an earlier rig's re-seat this pass may have moved it); else, as before.
+            let ahead = ahead.filter(|p| p.valid && same_bits(&p.root_g, &root_g));
+            let (worlds, touched): (&[GlobalTransform], &[bool]) = match ahead {
+                Some(p) => (&p.worlds, &p.touched),
+                None => {
+                    let root_rel = crate::rig_palette::rebase_global(root_g, origin);
+                    rig_worlds_into(rig, root_rel, cam_basis, worlds, touched);
+                    (&worlds[..], &touched[..])
+                }
+            };
             if let Some(skin) = skin {
-                if let Some(ibp) = ibps.get(&skin.ibp) {
-                    palettes.write_rig_worlds(skin, worlds, ibp, origin);
+                match ahead.filter(|p| p.has_rows) {
+                    Some(p) => palettes.write_rig_rows(skin, &p.rows, origin),
+                    None => {
+                        if let Some(ibp) = ibps.get(&skin.ibp) {
+                            palettes.write_rig_worlds(skin, worlds, ibp, origin);
+                        }
+                    }
                 }
             }
             if !rig.has_special && !root_moved {
@@ -269,14 +311,15 @@ pub fn finalize_rig_worlds(
                 }
             }
         };
-    for &holder in refresh.iter() {
+    for (i, &holder) in refresh.iter().enumerate() {
         let Ok((_, rig, skin, _, rider, _)) = rigs.get_mut(holder) else {
             continue;
         };
         let rig = rig.into_inner();
         // A rider's rows are the rider lane's: no skin, so only the anchors.
         let skin = skin.filter(|_| !rider);
-        finalize(rig, skin, &mut globals, &mut cascade, false);
+        let p = if ahead { pre.get(i) } else { None };
+        finalize(rig, skin, &mut globals, &mut cascade, false, p);
         rig.pose_dirty = false;
     }
     // Re-finalize each rig whose seat a patch walk moved; one level deep by construction.
@@ -288,7 +331,7 @@ pub fn finalize_rig_worlds(
             let rig = rig.into_inner();
             let mut ignore = Vec::new();
             let skin = skin.filter(|_| !rider);
-            finalize(rig, skin, &mut globals, &mut ignore, true);
+            finalize(rig, skin, &mut globals, &mut ignore, true, None);
             rig.pose_dirty = false;
         }
     }
@@ -299,6 +342,89 @@ pub fn finalize_rig_worlds(
             t0.elapsed().as_secs_f32() * 1000.0
         );
     }
+}
+
+/// MONKEY (perf P5): one refreshed rig's first-pass chain, composed ahead on the
+/// compute pool from the root it had when the pass began.
+#[derive(Default)]
+pub struct PreWorld {
+    /// A chain was composed (the rig needs one and its root resolved).
+    valid: bool,
+    /// The root it was composed from, compared bit for bit when it is used.
+    root_g: GlobalTransform,
+    worlds: Vec<GlobalTransform>,
+    touched: Vec<bool>,
+    /// `rows` holds the palette rows (`frame x ibp`) for the rig's skin.
+    has_rows: bool,
+    rows: Vec<[f32; 4]>,
+}
+
+/// Bit equality (a `-0.0` and a `0.0` compose to different bits).
+fn same_bits(a: &GlobalTransform, b: &GlobalTransform) -> bool {
+    let (a, b) = (a.affine().to_cols_array(), b.affine().to_cols_array());
+    a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// One rig's inputs to [`precompute_worlds`].
+type PreJob<'a> = (&'a RigPose, Option<(&'a RigSkin, &'a [Mat4])>, GlobalTransform);
+
+/// The pure half of [`finalize_rig_worlds`]'s first pass for every refreshed rig, split across the
+/// pool: the chain and the palette rows, nothing written to any shared state.
+#[allow(clippy::type_complexity)]
+fn precompute_worlds(
+    par: crate::rig_par::RigPar,
+    refresh: &[Entity],
+    rigs: &Query<(
+        Entity,
+        &mut RigPose,
+        Option<&RigSkin>,
+        Has<AnimParked>,
+        Has<crate::rig_rider::RigRider>,
+        Has<AnimHold>,
+    )>,
+    globals: &Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+    ibps: &Assets<SkinnedMeshInverseBindposes>,
+    cam: Option<(Vec3, Vec3, Vec3)>,
+    pre: &mut Vec<PreWorld>,
+) {
+    if pre.len() < refresh.len() {
+        pre.resize_with(refresh.len(), PreWorld::default);
+    }
+    let mut items: Vec<(&mut PreWorld, Option<PreJob>)> = pre
+        .iter_mut()
+        .zip(refresh.iter())
+        .map(|(p, &holder)| {
+            let job = rigs.get(holder).ok().and_then(|(_, rig, skin, _, rider, _)| {
+                // A rider's rows are the rider lane's (`finalize` drops its skin too).
+                let skin = skin.filter(|_| !rider);
+                // As `finalize`: a slot-less rig without special bones composes nothing.
+                if skin.is_none() && !rig.has_special {
+                    return None;
+                }
+                let root_g = globals.get(rig.joints_root).ok().map(|(_, g)| *g)?;
+                let rows = skin.and_then(|s| ibps.get(&s.ibp).map(|i| (s, &i[..])));
+                Some((rig, rows, root_g))
+            });
+            (p, job)
+        })
+        .collect();
+    let mut none: Vec<()> = Vec::new();
+    crate::rig_par::run(par, &mut items, &mut none, |(p, job), _| {
+        p.valid = false;
+        p.has_rows = false;
+        let Some((rig, rows, root_g)) = *job else {
+            return;
+        };
+        let origin = crate::rig_palette::rebase_origin(root_g.translation());
+        let root_rel = crate::rig_palette::rebase_global(root_g, origin);
+        rig_worlds_into(rig, root_rel, cam, &mut p.worlds, &mut p.touched);
+        p.root_g = root_g;
+        p.valid = true;
+        if let Some((skin, ibp)) = rows {
+            RigPalettes::rig_rows_into(skin, &p.worlds, ibp, &mut p.rows);
+            p.has_rows = true;
+        }
+    });
 }
 
 /// Register the model pass; [`crate::billboard::BillboardPlugin`] chains the world pass.
@@ -386,6 +512,201 @@ mod tests {
             (Vec3::from(far) - Vec3::from(rig.model[2].translation)).length() > 0.1,
             "the spine sweep really does carry the seat"
         );
+    }
+
+    // ------------------------------------------------------------- MONKEY (perf P5)
+
+    use crate::rig_par::RigPar;
+    use bevy::ecs::system::RunSystemOnce;
+
+    const SPLIT: RigPar = RigPar {
+        on: true,
+        min_units: 2,
+    };
+
+    fn pool() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    }
+
+    /// A deterministic pseudo-random stream (no `rand` dependency; same values every run).
+    struct Lcg(u64);
+    impl Lcg {
+        fn f(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn bits(a: &bevy::math::Affine3A) -> [u32; 12] {
+        a.to_cols_array().map(f32::to_bits)
+    }
+
+    fn gbits(g: &GlobalTransform) -> [u32; 12] {
+        bits(&g.affine())
+    }
+
+    fn tbits(t: &Transform) -> [u32; 10] {
+        let mut out = [0u32; 10];
+        for (o, v) in out.iter_mut().zip(
+            t.translation
+                .to_array()
+                .into_iter()
+                .chain(t.rotation.to_array())
+                .chain(t.scale.to_array()),
+        ) {
+            *o = v.to_bits();
+        }
+        out
+    }
+
+    /// A varied chain: some billboards (`special`), some arms, `n` bones.
+    fn synth_skeleton(rng: &mut Lcg, n: usize, special: bool) -> ModelSkeleton {
+        let joints = (0..n)
+            .map(|i| ModelJoint {
+                parent: if i == 0 { -1 } else { (i as i16 - 1) / 2 },
+                local_translation: Vec3::new(rng.f(), rng.f() + 1.0, rng.f()) * 0.3,
+                billboard: (special && i == 0).then_some(BillboardKind::Spherical),
+                parent_arm: (special && i == n - 1).then_some(benilla_formats::ParentArm {
+                    ignore_translate: false,
+                    basis: benilla_formats::ParentBasis::RootBasis,
+                }),
+            })
+            .collect();
+        skeleton(joints)
+    }
+
+    /// `n` rigs (anchors on a few bones each, every 7th with special bones, every 11th a rider
+    /// seated on the previous rig's anchor), the same in every call.
+    fn crowd(world: &mut World, n: usize, skins: bool) -> Vec<(Entity, Vec<Entity>)> {
+        let mut rng = Lcg(0x5eed);
+        let ibp = {
+            let mut assets = Assets::<SkinnedMeshInverseBindposes>::default();
+            let mats: Vec<Mat4> = (0..12)
+                .map(|i| Mat4::from_translation(Vec3::new(0.0, -(i as f32) * 0.1, 0.0)))
+                .collect();
+            let h = assets.add(SkinnedMeshInverseBindposes::from(mats));
+            world.insert_resource(assets);
+            h
+        };
+        world.insert_resource(RigPalettes::default());
+        world.spawn((
+            WorldCamera,
+            GlobalTransform::from(
+                Transform::from_xyz(3.0, 2.0, 9.0).looking_at(Vec3::ZERO, Vec3::Y),
+            ),
+        ));
+        let mut out: Vec<(Entity, Vec<Entity>)> = Vec::new();
+        for i in 0..n {
+            let bones = 6 + i % 7;
+            let special = i % 7 == 0;
+            let sk = synth_skeleton(&mut rng, bones, special);
+            let root_t = Transform::from_xyz(rng.f() * 50.0 - 9464.0, rng.f(), rng.f() * 50.0)
+                .with_rotation(Quat::from_rotation_y(rng.f() * 3.0));
+            // A rider: its root rides the previous rig's last anchor.
+            let parent_anchor = (i % 11 == 10)
+                .then(|| out.last().and_then(|(_, a)| a.last().copied()))
+                .flatten();
+            let root = world
+                .spawn((root_t, GlobalTransform::from(root_t)))
+                .id();
+            if let Some(a) = parent_anchor {
+                world.entity_mut(root).insert(ChildOf(a));
+            }
+            let mut rig = RigPose::new(root, &sk);
+            for l in rig.locals.iter_mut() {
+                l.rotation = Quat::from_euler(EulerRot::XYZ, rng.f(), rng.f(), rng.f());
+                l.scale = Vec3::splat(1.0 + rng.f() * 0.1);
+            }
+            rig.pose_dirty = true;
+            let mut anchors = Vec::new();
+            for b in [1u16, (bones as u16) / 2, bones as u16 - 1] {
+                let a = world
+                    .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY, ChildOf(root)))
+                    .id();
+                // A rigid child under the anchor, re-composed by the walk.
+                world.spawn((
+                    Transform::from_xyz(0.0, 0.1, 0.0),
+                    GlobalTransform::IDENTITY,
+                    ChildOf(a),
+                ));
+                rig.anchors.push((b, a));
+                anchors.push(a);
+            }
+            let holder = world.spawn(rig).id();
+            if parent_anchor.is_some() {
+                world.entity_mut(root).insert(RigFrame(holder));
+            }
+            if skins {
+                let skin = {
+                    let mut pal = world.resource_mut::<RigPalettes>();
+                    RigSkin::allocate_bones(&mut pal, bones as u32, ibp.clone())
+                };
+                if let Some(skin) = skin {
+                    world.entity_mut(holder).insert(skin);
+                }
+            }
+            out.push((holder, anchors));
+        }
+        out
+    }
+
+    /// Run the model pass and the world pass once under `par`; everything they write, as bits.
+    fn passes(par: RigPar, n: usize) -> (Vec<Vec<u32>>, Vec<[u32; 4]>) {
+        pool();
+        let mut world = World::new();
+        world.insert_resource(par);
+        let rigs = crowd(&mut world, n, true);
+        world.run_system_once(compose_rig_models).unwrap();
+        world.run_system_once(finalize_rig_worlds).unwrap();
+        let mut seen = Vec::new();
+        for (holder, anchors) in &rigs {
+            let rig = world.get::<RigPose>(*holder).unwrap();
+            let mut v: Vec<u32> = rig.model.iter().flat_map(bits).collect();
+            v.push(u32::from(rig.pose_dirty));
+            for a in anchors {
+                v.extend(tbits(world.get::<Transform>(*a).unwrap()));
+                v.extend(gbits(world.get::<GlobalTransform>(*a).unwrap()));
+                for c in world.get::<Children>(*a).into_iter().flat_map(|c| c.iter()) {
+                    v.extend(gbits(world.get::<GlobalTransform>(c).unwrap()));
+                }
+            }
+            seen.push(v);
+        }
+        let pal = world.resource::<RigPalettes>();
+        let rows = pal.rows_for_test().iter().map(|r| r.map(f32::to_bits)).collect();
+        (seen, rows)
+    }
+
+    /// The split model and world passes write exactly what the serial ones do, bit for bit, for a
+    /// few hundred rigs (riders and billboards among them).
+    #[test]
+    fn split_rig_passes_match_the_serial_ones_bit_for_bit() {
+        let serial = passes(RigPar::serial(), 300);
+        let split = passes(SPLIT, 300);
+        assert_eq!(serial.0.len(), 300);
+        for (i, (a, b)) in serial.0.iter().zip(split.0.iter()).enumerate() {
+            assert_eq!(a, b, "rig {i}: model, anchors or rigid children differ");
+        }
+        assert!(serial.1 == split.1, "palette rows differ");
+        // The rows were written at all (or the comparison measures nothing).
+        assert!(serial.1.iter().any(|r| r.iter().any(|&w| w != 0)));
+    }
+
+    /// Below the threshold the loops do not split; at it they do (when the pool has workers).
+    #[test]
+    fn rig_passes_stay_serial_below_the_threshold() {
+        pool();
+        let par = RigPar {
+            on: true,
+            min_units: 24,
+        };
+        assert_eq!(par.chunks_for(23), 1);
+        assert_eq!(RigPar::serial().chunks_for(300), 1);
+        // A small crowd under the default switch gives the serial answer too.
+        assert_eq!(passes(par, 12), passes(RigPar::serial(), 12));
     }
 
     #[test]

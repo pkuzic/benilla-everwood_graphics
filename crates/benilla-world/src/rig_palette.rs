@@ -370,6 +370,56 @@ impl RigPalettes {
         }
     }
 
+    /// MONKEY (perf P5): [`Self::write_rig_worlds`]'s rows computed off the
+    /// palette (the same `frame × ibp` per bone, so the same bits), for a world pass that splits
+    /// its per-rig math across the compute pool; [`Self::write_rig_rows`] lands them.
+    pub(crate) fn rig_rows_into(
+        rig: &RigSkin,
+        worlds: &[GlobalTransform],
+        ibp: &[Mat4],
+        out: &mut Vec<[f32; 4]>,
+    ) {
+        let n = (worlds.len().min(ibp.len()) as u32).min(rig.len) as usize;
+        out.clear();
+        out.reserve(3 * n);
+        for b in 0..n {
+            let m = worlds[b].affine() * Affine3A::from_mat4(ibp[b]);
+            let (m3, t) = (m.matrix3, m.translation);
+            out.push([m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x]);
+            out.push([m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y]);
+            out.push([m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z]);
+        }
+    }
+
+    /// MONKEY (perf P5): the rows, for the split world pass's bit-for-bit test.
+    #[cfg(test)]
+    pub(crate) fn rows_for_test(&self) -> &[[f32; 4]] {
+        &self.rows
+    }
+
+    /// MONKEY (perf P5): land rows from [`Self::rig_rows_into`]; the same bookkeeping as
+    /// [`Self::write_rig_worlds`] (cost, origin, copy-on-write, dirty range).
+    pub(crate) fn write_rig_rows(&mut self, rig: &RigSkin, rows3: &[[f32; 4]], origin: Vec3) {
+        let n = (rows3.len() / 3) as u32;
+        let (slot, base) = (rig.slot, rig.base);
+        self.cost_rows += n;
+        self.set_origin(slot, origin);
+        let wm = self.bone_watermark();
+        let rows = rows_make_mut(
+            &mut self.rows,
+            &mut self.spare,
+            wm,
+            &mut self.cost_copies,
+            &mut self.cost_copy_us,
+        );
+        let r = 3 * base as usize;
+        rows[r..r + 3 * n as usize].copy_from_slice(&rows3[..3 * n as usize]);
+        if n > 0 {
+            let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
+            self.dirty.push((base, n, mirrored));
+        }
+    }
+
     /// The rider write: every row of `slot` gets one rigid frame in the host rig's space (a model
     /// at bind pose has one placement for every joint), with the host's position as origin. An
     /// unchanged frame is a no-op, by bit equality so a sub-epsilon move still lands.
