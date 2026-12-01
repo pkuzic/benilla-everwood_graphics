@@ -837,7 +837,7 @@ impl WorldAssets {
         Some(handle)
     }
 
-    /// A clamp-sampled sRGB sprite, mip 0 only, opened as an interface texture
+    /// A clamp-sampled sRGB sprite, mipmapped and trilinear (MONKEY ui mips), opened as an interface texture
     /// ([`LooseOpen::Index`], as `CSimpleTexture::SetTexture` loads at `0x770281`): every UI quad.
     pub fn sprite_texture(
         &mut self,
@@ -864,7 +864,7 @@ impl WorldAssets {
             return cached;
         }
         let loaded = decode_texture(&self.chain, &self.loose, path, open)
-            .map(|(w, h, rgba)| images.add(sprite_image(w, h, rgba)));
+            .map(|(w, h, rgba)| images.add(sprite_image_mipped(w, h, rgba, false)));
         let open = loose_open_for(path, open);
         self.cache.sprites.insert(key, open, loaded.clone());
         loaded
@@ -913,7 +913,8 @@ impl WorldAssets {
         made
     }
 
-    /// A UI sprite loaded with the wrap flag, repeating on both axes ([`sprite_image_tiled`]).
+    /// A UI sprite loaded with the wrap flag, repeating on both axes, mipmapped
+    /// ([`sprite_image_mipped`]).
     pub fn sprite_texture_wrapped(
         &mut self,
         path: &str,
@@ -925,7 +926,7 @@ impl WorldAssets {
             return cached;
         }
         let loaded = decode_texture(&self.chain, &self.loose, path, LooseOpen::Index)
-            .map(|(w, h, rgba)| images.add(sprite_image_tiled(w, h, rgba)));
+            .map(|(w, h, rgba)| images.add(sprite_image_mipped(w, h, rgba, true)));
         let open = loose_open_for(path, LooseOpen::Index);
         self.cache.tiled.insert(key, open, loaded.clone());
         loaded

@@ -246,6 +246,160 @@ pub fn sprite_image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
     image
 }
 
+/// MONKEY (ui mips): [`sprite_image`] with a full mip chain and trilinear filtering, for the
+/// interface textures (`WorldAssets::sprite_texture*`). The 1.12 client uploads UI art mipmapped;
+/// a single level aliases once art authored large (WoW Forever's 128 px button caps, 1024-2048
+/// atlas pages) is drawn at 20 px: a lone bright rim texel survives 2x2 bilinear as speckle.
+/// Drawn at 1:1 or magnified the sampler stays on level 0, so stock-size art is unchanged.
+/// `repeat` is [`sprite_image_tiled`]'s wrap flag.
+pub fn sprite_image_mipped(width: u32, height: u32, rgba: Vec<u8>, repeat: bool) -> Image {
+    let levels = ui_mip_count(width, height);
+    if levels <= 1 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        // A 1x1 or a short buffer keeps the single level.
+        return if repeat {
+            sprite_image_tiled(width, height, rgba)
+        } else {
+            sprite_image(width, height, rgba)
+        };
+    }
+    let mut image = Image::new_uninit(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.data = Some(ui_mip_chain(width, height, rgba));
+    image.texture_descriptor.mip_level_count = levels;
+    let mode = if repeat {
+        ImageAddressMode::Repeat
+    } else {
+        ImageAddressMode::ClampToEdge
+    };
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: mode,
+        address_mode_v: mode,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        // Always trilinear: the UI does not follow the world's `trilinear` CVar.
+        mipmap_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    image
+}
+
+/// Levels down to 1x1 on the longer side: `floor(log2(max(w, h))) + 1`.
+pub fn ui_mip_count(width: u32, height: u32) -> u32 {
+    32 - width.max(height).max(1).leading_zeros()
+}
+
+/// The sRGB byte to linear table the downsample averages in.
+fn srgb_decode_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0f32; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            let c = i as f32 / 255.0;
+            *v = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
+/// The sRGB byte nearest a linear value: a binary search of the decode table, the exact inverse
+/// of what the sampler decodes, with no `powf` per texel.
+fn srgb_encode(lut: &[f32; 256], v: f32) -> u8 {
+    if v <= 0.0 {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    // The first byte whose decode is >= v, then the nearer of it and the one below.
+    let i = lut.partition_point(|&x| x < v);
+    if i == 0 {
+        return 0;
+    }
+    if i >= 256 {
+        return 255;
+    }
+    if v - lut[i - 1] <= lut[i] - v {
+        (i - 1) as u8
+    } else {
+        i as u8
+    }
+}
+
+/// The full mip chain of a straight-alpha sRGB RGBA8 image, level 0 first, each level a box of
+/// the one above (2x2; an odd side's last row/column folds into the final box).
+///
+/// Alpha-weighted: colour is averaged in linear light weighted by each texel's alpha, so the
+/// transparent margins of atlas cells (often black RGB) neither darken nor fringe the coarser
+/// levels; alpha is the plain mean (coverage). A box with no coverage at all keeps the plain
+/// colour mean, so a bilinear tap into it still blends sensibly.
+pub fn ui_mip_chain(width: u32, height: u32, level0: Vec<u8>) -> Vec<u8> {
+    let lut = srgb_decode_lut();
+    let levels = ui_mip_count(width, height);
+    let mut out = level0;
+    let (mut w, mut h) = (width as usize, height as usize);
+    let mut start = 0usize;
+    for _ in 1..levels {
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = Vec::with_capacity(nw * nh * 4);
+        {
+            let cur = &out[start..start + w * h * 4];
+            for y in 0..nh {
+                let y0 = (2 * y).min(h - 1);
+                let y1 = if y == nh - 1 { h - 1 } else { 2 * y + 1 };
+                for x in 0..nw {
+                    let x0 = (2 * x).min(w - 1);
+                    let x1 = if x == nw - 1 { w - 1 } else { 2 * x + 1 };
+                    let (mut wr, mut wg, mut wb, mut asum) = (0f32, 0f32, 0f32, 0f32);
+                    let (mut pr, mut pg, mut pb, mut n) = (0f32, 0f32, 0f32, 0f32);
+                    for sy in y0..=y1 {
+                        for sx in x0..=x1 {
+                            let i = (sy * w + sx) * 4;
+                            let a = f32::from(cur[i + 3]) / 255.0;
+                            let r = lut[cur[i] as usize];
+                            let g = lut[cur[i + 1] as usize];
+                            let b = lut[cur[i + 2] as usize];
+                            wr += r * a;
+                            wg += g * a;
+                            wb += b * a;
+                            pr += r;
+                            pg += g;
+                            pb += b;
+                            asum += a;
+                            n += 1.0;
+                        }
+                    }
+                    let (r, g, b) = if asum > 1e-6 {
+                        (wr / asum, wg / asum, wb / asum)
+                    } else {
+                        (pr / n, pg / n, pb / n)
+                    };
+                    next.push(srgb_encode(lut, r));
+                    next.push(srgb_encode(lut, g));
+                    next.push(srgb_encode(lut, b));
+                    next.push((asum / n * 255.0).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+        start = out.len();
+        out.extend_from_slice(&next);
+        w = nw;
+        h = nh;
+    }
+    out
+}
+
 /// A coverage mask (the minimap's `MinimapMask.blp`, its circle ramp in the alpha): sampled like
 /// [`sprite_image`] but uploaded `Rgba8Unorm`, since the shader reads coverage, not colour.
 pub fn mask_image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
@@ -375,6 +529,57 @@ pub fn extend_nearest(out: &mut Vec<u8>, src: &[u8], sw: u32, sh: u32, dw: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_mip_chain_sizes_reach_one_texel() {
+        assert_eq!(ui_mip_count(1, 1), 1);
+        assert_eq!(ui_mip_count(128, 32), 8);
+        assert_eq!(ui_mip_count(2048, 512), 12);
+        assert_eq!(ui_mip_count(5, 3), 3);
+        // 4x2 -> 2x1 -> 1x1: 32 + 8 + 4 bytes.
+        let chain = ui_mip_chain(4, 2, vec![200u8; 4 * 2 * 4]);
+        assert_eq!(chain.len(), 32 + 8 + 4);
+        assert!(chain.iter().all(|&b| b == 200), "a flat image stays flat on every level");
+        // 5x3 -> 2x1 -> 1x1, the odd row and column folded in.
+        assert_eq!(ui_mip_chain(5, 3, vec![9u8; 5 * 3 * 4]).len(), (15 + 2 + 1) * 4);
+        let image = sprite_image_mipped(128, 32, vec![0u8; 128 * 32 * 4], false);
+        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+        assert_eq!(
+            image.data.as_ref().map(Vec::len),
+            Some(image_gpu_bytes(&image)),
+            "the chain fills every level the descriptor declares"
+        );
+        let ImageSampler::Descriptor(s) = &image.sampler else {
+            panic!("explicit sampler");
+        };
+        assert_eq!(s.mipmap_filter, ImageFilterMode::Linear);
+        assert_eq!(s.address_mode_u, ImageAddressMode::ClampToEdge);
+        let tiled = sprite_image_mipped(16, 16, vec![0u8; 16 * 16 * 4], true);
+        let ImageSampler::Descriptor(s) = &tiled.sampler else {
+            panic!("explicit sampler");
+        };
+        assert_eq!(s.address_mode_v, ImageAddressMode::Repeat);
+    }
+
+    #[test]
+    fn ui_mip_chain_weights_colour_by_alpha() {
+        // One opaque red texel beside three transparent black ones: the colour stays pure red
+        // (no darkening by the black margin), the coverage is a quarter.
+        let mut px = vec![0u8; 2 * 2 * 4];
+        px[..4].copy_from_slice(&[255, 0, 0, 255]);
+        let chain = ui_mip_chain(2, 2, px);
+        assert_eq!(&chain[16..20], &[255, 0, 0, 64]);
+        // Fully transparent: the plain colour mean survives.
+        let mut px = vec![0u8; 2 * 2 * 4];
+        px[..4].copy_from_slice(&[255, 255, 255, 0]);
+        let chain = ui_mip_chain(2, 2, px);
+        assert_eq!(chain[19], 0);
+        assert!(chain[16] > 100, "the plain linear mean of one white and three black texels");
+        // Opaque black and white average in linear light (sRGB 188), not in gamma (128).
+        let px = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255].to_vec();
+        let chain = ui_mip_chain(2, 2, px);
+        assert_eq!(&chain[16..20], &[188, 188, 188, 255]);
+    }
 
     /// Two 2x2 frames with far-apart means and a full 2-level chain each.
     fn dc_frames() -> Vec<BlpMipChain> {

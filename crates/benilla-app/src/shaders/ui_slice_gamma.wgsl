@@ -1,6 +1,7 @@
 // The glue screens' Bevy UI nine-patch shader, which every glue `Backdrop` draws through. Vendored
 // from `bevy_ui_render` 0.18.1 `src/ui_texture_slice.wgsl`, verbatim except `linear_to_srgb` and
-// the final colour; re-diff on every Bevy upgrade.
+// the final colour (and, MONKEY ui mips, the gradient-sampled texel); re-diff on every Bevy
+// upgrade.
 
 #import bevy_render::view::View;
 #import bevy_render::globals::Globals;
@@ -102,6 +103,20 @@ fn map_axis_with_repeat(
     }
 }
 
+// MONKEY (ui mips): d(slice coordinate)/d(p) on one axis, the slope `map_axis_with_repeat` has
+// without its `fract`. UI sprites are mipmapped, and the derivative of a wrapped coordinate jumps
+// at every repeat seam, which would pick the coarsest level there for a one-pixel line.
+fn axis_slope(p: f32, il: f32, ih: f32, tl: f32, th: f32, r: f32) -> f32 {
+    if p < il {
+        return tl / il;
+    } else if ih < p {
+        return (1 - th) / (1 - ih);
+    } else if ih > il {
+        return r * (th - tl) / (ih - il);
+    }
+    return 0.0;
+}
+
 fn map_uvs_to_slice(
     uv: vec2<f32>,
     target_slices: vec4<f32>,
@@ -137,7 +152,16 @@ fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
     // ── Changed from upstream ──
     // Upstream returns `in.color * textureSample(...)`; both factors go back to bytes first, as the
     // reference's gamma-space `SetBackdropColor` tint.
-    let texel = textureSample(sprite_texture, sprite_sampler, atlas_uv);
+    // MONKEY (ui mips): the continuous slope's gradients, not the wrapped UV's.
+    var r = in.repeat.xy;
+    if in.target_slices.x <= in.uv.x && in.uv.x <= in.target_slices.z && in.target_slices.y <= in.uv.y && in.uv.y <= in.target_slices.w {
+        r = in.repeat.zw;
+    }
+    let slope = vec2(
+        axis_slope(in.uv.x, in.target_slices.x, in.target_slices.z, in.texture_slices.x, in.texture_slices.z, r.x),
+        axis_slope(in.uv.y, in.target_slices.y, in.target_slices.w, in.texture_slices.y, in.texture_slices.w, r.y),
+    ) * (in.atlas_rect.zw - in.atlas_rect.xy);
+    let texel = textureSampleGrad(sprite_texture, sprite_sampler, atlas_uv, slope * dpdx(in.uv), slope * dpdy(in.uv));
     return vec4<f32>(
         linear_to_srgb(in.color.rgb) * linear_to_srgb(texel.rgb),
         in.color.a * texel.a,
