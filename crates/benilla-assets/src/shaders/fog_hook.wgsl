@@ -62,11 +62,14 @@ fn fog_is_modern(sel_row: vec4<f32>) -> bool {
 // n = 0, which decodes to the angle exactly, so every pre-existing path is bit-identical.
 // On (Modern only): a distance haze over the scene (aerial perspective, optical depth `k` at the
 // scene fog end) plus a Mie-like forward-scatter glow toward the sun in the haze, the fog and the
-// sky. The glow is added in gamma and may pass 1.0 near the sun, which the HDR bloom picks up.
+// sky. GFX (gfxpick 1124): the glow is SCREENED onto its base (`fog_atmos_screen`), never added:
+// added, it stacked on the sky's own sun glow and blew the sky round the sun into one white blob.
+// Screened, it lifts the darker haze and sky and fades out as the base nears white, so the sun's
+// disc and halo keep their gradation.
 const FOG_ATMOS_STEP: f32 = 4.0;
 const FOG_ATMOS_UNITS: f32 = 16.0;
 // Glow gain and haze share at strength 1 (tier 1); the haze share is capped.
-const FOG_ATMOS_GLOW: f32 = 0.5;
+const FOG_ATMOS_GLOW: f32 = 0.35;
 const FOG_ATMOS_HAZE: f32 = 0.32;
 const FOG_ATMOS_HAZE_MAX: f32 = 0.7;
 const FOG_ATMOS_K: f32 = 1.8;
@@ -100,8 +103,17 @@ fn fog_atmos_glow(dir: vec3<f32>, sel_row: vec4<f32>) -> f32 {
     let sun = fog_oct_decode(sel_row.zw);
     let day = smoothstep(-0.1, 0.05, sun.y);
     let c = dot(dir, sun);
-    let mie = 0.6 * fog_hg_norm(c, 0.7) + 0.4 * fog_hg_norm(c, 0.92);
+    // GFX (gfxpick 1124): a wide lobe only; the tight core lobe (g 0.92) doubled the sky's own sun
+    // glow (`sky_fx::sun_glow`) right where the sky is already brightest.
+    let mie = 0.8 * fog_hg_norm(c, 0.6) + 0.2 * fog_hg_norm(c, 0.8);
     return FOG_ATMOS_GLOW * s * day * mie;
+}
+
+// GFX (gfxpick 1124): `add` (colour x glow weight) screened onto `base`: the lift shrinks as a
+// channel nears 1 and never passes it, so bright sky and the sun's halo are not pushed to white.
+fn fog_atmos_screen(base: vec3<f32>, add: vec3<f32>) -> vec3<f32> {
+    let b = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));
+    return max(base, b + max(add, vec3<f32>(0.0)) * (vec3<f32>(1.0) - b));
 }
 
 // The haze's share (0..FOG_ATMOS_HAZE_MAX) at radial distance `d` for scene fog end `end`.
@@ -200,8 +212,10 @@ fn fog_sample(
         if (span.x == 0.0 && span.y == 1.0) {
             // The WDL hull's own pair: the horizon, fully fogged in the far colour.
             // GFX (forever atmosphere): the far hull glows toward the sun too (0 when off).
-            let hull = fog_modern_colour(fog_rgb, dir, d, mf.fog_b, mf.fog_c, mf.fog_d)
-                + mf.fog_b.rgb * fog_atmos_glow(dir, mf.fog_d);
+            let hull = fog_atmos_screen(
+                fog_modern_colour(fog_rgb, dir, d, mf.fog_b, mf.fog_c, mf.fog_d),
+                mf.fog_b.rgb * fog_atmos_glow(dir, mf.fog_d),
+            );
             return vec4<f32>(hull, 0.0);
         }
         if (abs(span.y - mf.fog_d.x) > 0.01) {
@@ -218,7 +232,7 @@ fn fog_sample(
         if (fog_atmos_tier(mf.fog_d) > 0.0) {
             survival = survival * (1.0 - fog_atmos_haze(d, mf.fog_d.x, mf.fog_d));
             if (scene_colour) {
-                rgb = rgb + mf.fog_b.rgb * fog_atmos_glow(dir, mf.fog_d);
+                rgb = fog_atmos_screen(rgb, mf.fog_b.rgb * fog_atmos_glow(dir, mf.fog_d));
             }
         }
         return vec4<f32>(rgb, survival);
