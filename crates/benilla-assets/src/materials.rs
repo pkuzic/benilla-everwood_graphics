@@ -781,17 +781,22 @@ mod tests {
 
     /// Returns the colour factor and the final colour for a mid-grey-ish input.
     fn at_macro(color: [f32; 3], xz: [f32; 2], strength: f32) -> [f32; 3] {
+        // MONKEY (anti-tile, 1113): two octaves, the finer (7.3 yd, offset lattice) at half weight.
         let n = at_noise([xz[0] / 25.0, xz[1] / 25.0]);
-        let c = [n[0] * 2.0 - 1.0, n[1] * 2.0 - 1.0];
+        let n2 = at_noise([xz[0] / 7.3 + 17.3, xz[1] / 7.3 + 5.9]);
+        let c = [
+            n[0] * 2.0 - 1.0 + 0.5 * (n2[0] * 2.0 - 1.0),
+            n[1] * 2.0 - 1.0 + 0.5 * (n2[1] * 2.0 - 1.0),
+        ];
         let l = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
         let sat = 1.0 + 0.15 * strength * c[1];
         let tint = [1.0 + 0.03 * strength * c[1], 1.0, 1.0 - 0.03 * strength * c[1]];
-        let bright = 1.0 + 0.08 * strength * c[0];
+        let bright = 1.0 + 0.09 * strength * c[0];
         [0, 1, 2].map(|k| ((l + (color[k] - l) * sat) * tint[k] * bright).max(0.0))
     }
 
     fn at_far_k(dist: f32, strength: f32) -> f32 {
-        let t = ((dist - 30.0) / 50.0).clamp(0.0, 1.0);
+        let t = ((dist - 12.0) / 33.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t) * (0.5 * strength).clamp(0.0, 1.0)
     }
 
@@ -828,18 +833,19 @@ mod tests {
             lo = lo.min(o[1]);
             hi = hi.max(o[1]);
         }
-        // Grey has no saturation to shift; the green channel carries only the +-8% brightness.
-        assert!(lo >= 0.5 * 0.92 - 1e-4 && hi <= 0.5 * 1.08 + 1e-4, "{lo}..{hi}");
+        // Grey has no saturation to shift; the green channel carries only the brightness, at most
+        // +-13.5% (two octaves summing to +-1.5, times 0.09).
+        assert!(lo >= 0.5 * 0.865 - 1e-4 && hi <= 0.5 * 1.135 + 1e-4, "{lo}..{hi}");
         assert!(hi - lo > 0.02, "the variation is actually there: {lo}..{hi}");
         // Strength 0 is the identity.
         assert_eq!(at_macro([0.3, 0.5, 0.2], [10.0, 20.0], 0.0), [0.3, 0.5, 0.2]);
     }
 
     #[test]
-    fn the_anti_tile_far_blend_ramps_between_30_and_80_yards() {
+    fn the_anti_tile_far_blend_ramps_between_12_and_45_yards() {
         assert_eq!(at_far_k(0.0, 1.0), 0.0);
-        assert_eq!(at_far_k(30.0, 1.0), 0.0);
-        assert!((at_far_k(80.0, 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(at_far_k(12.0, 1.0), 0.0);
+        assert!((at_far_k(45.0, 1.0) - 0.5).abs() < 1e-6);
         assert!((at_far_k(500.0, 2.0) - 1.0).abs() < 1e-6);
         assert_eq!(at_far_k(500.0, 0.0), 0.0);
         let mut prev = 0.0;
@@ -855,14 +861,16 @@ mod tests {
         let terrain = include_str!("shaders/terrain.wgsl");
         for needle in [
             "const ANTITILE_PERIOD_YD: f32 = 25.0;",
-            "const ANTITILE_FAR_START_YD: f32 = 30.0;",
-            "const ANTITILE_FAR_END_YD: f32 = 80.0;",
+            "const ANTITILE_PERIOD2_YD: f32 = 7.3;",
+            "const ANTITILE_FAR_START_YD: f32 = 12.0;",
+            "const ANTITILE_FAR_END_YD: f32 = 45.0;",
             "const ANTITILE_FAR_FREQ: f32 = 0.37;",
             "var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));",
             "let u = f * f * (vec2<f32>(3.0) - 2.0 * f);",
             "let sat = 1.0 + 0.15 * strength * c.y;",
             "o = o * vec3<f32>(1.0 + 0.03 * strength * c.y, 1.0, 1.0 - 0.03 * strength * c.y);",
-            "return max(o * (1.0 + 0.08 * strength * c.x), vec3<f32>(0.0));",
+            "+ 0.5 * (antitile_noise(world_xz / ANTITILE_PERIOD2_YD + vec2<f32>(17.3, 5.9)) * 2.0 - vec2<f32>(1.0));",
+            "return max(o * (1.0 + 0.09 * strength * c.x), vec3<f32>(0.0));",
             "let at_mode = i32(clamp(t.params_b.z + 0.5, 0.0, 2.0));",
             "let at_k = smoothstep(ANTITILE_FAR_START_YD, ANTITILE_FAR_END_YD, at_d) * clamp(0.5 * at_str, 0.0, 1.0);",
         ] {

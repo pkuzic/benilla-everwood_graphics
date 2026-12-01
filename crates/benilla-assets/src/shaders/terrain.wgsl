@@ -583,6 +583,17 @@ const RELIEF_FADE_END: f32 = 45.0;
 // POM march steps: many at a grazing view, few looking straight down.
 const RELIEF_POM_STEPS_MAX: f32 = 16.0;
 const RELIEF_POM_STEPS_MIN: f32 = 4.0;
+// MONKEY (relief grazing fade): the relief maps are baked from the colour art, so they read as
+// relief only seen from above. The view's elevation over the ground is `v_ts.z` (its sine): below
+// `RELIEF_GRAZE_LO` the POM depth and the self-shadow are gone and the normal keeps only
+// `RELIEF_GRAZE_NORMAL_MIN` of its tilt; by `RELIEF_GRAZE_HI` all of it is back, so a top-down
+// view is exactly what it was. The parallax step also never divides by less than
+// `RELIEF_POM_MIN_Z` (offset limiting): the old `max(z, 0.1)` slid a texel up to 10x the depth at
+// a grazing view, the streaked "crumpled sheet" ground seen from a normal third-person camera.
+const RELIEF_GRAZE_LO: f32 = 0.2;
+const RELIEF_GRAZE_HI: f32 = 0.6;
+const RELIEF_GRAZE_NORMAL_MIN: f32 = 0.35;
+const RELIEF_POM_MIN_Z: f32 = 0.4;
 // The self-shadow march toward the sun, and how hard a blocking crest darkens (per unit height).
 const RELIEF_SHADOW_STEPS: u32 = 8u;
 const RELIEF_SHADOW_K: f32 = 4.0;
@@ -685,9 +696,14 @@ fn relief_sample(uv: vec2<f32>, li: vec4<i32>, a: vec4<f32>, count: i32, gx: vec
 // each layer at `ANTITILE_FAR_FREQ` x the UV frequency mixed into the colour (4 extra fetches,
 // gated on the mode UNIFORM; the taps live in `antitile_far_colour`, a function body top level).
 // The relief normal / cavity / POM are untouched. Mode 0 never runs any of it.
+// MONKEY (anti-tile, 1113): the 2x ground art and 16x aniso keep the repeat crisp at mid range, so
+// the far dual-scale tap now starts at 12 yd (was 30, full by 45 instead of 80) and the macro
+// variation adds a second, finer octave (`ANTITILE_PERIOD2_YD`) - the owner saw the Elwynn grass
+// repeat from an ordinary camera. Near the feet (< 12 yd) the ground is untouched.
 const ANTITILE_PERIOD_YD: f32 = 25.0;
-const ANTITILE_FAR_START_YD: f32 = 30.0;
-const ANTITILE_FAR_END_YD: f32 = 80.0;
+const ANTITILE_PERIOD2_YD: f32 = 7.3;
+const ANTITILE_FAR_START_YD: f32 = 12.0;
+const ANTITILE_FAR_END_YD: f32 = 45.0;
 const ANTITILE_FAR_FREQ: f32 = 0.37;
 
 fn antitile_hash(p: vec2<f32>) -> vec2<f32> {
@@ -709,12 +725,14 @@ fn antitile_noise(p: vec2<f32>) -> vec2<f32> {
 }
 
 fn antitile_macro(color: vec3<f32>, world_xz: vec2<f32>, strength: f32) -> vec3<f32> {
-    let c = antitile_noise(world_xz / ANTITILE_PERIOD_YD) * 2.0 - vec2<f32>(1.0);
+    // Two octaves (the finer one at half weight, offset so their lattices never line up).
+    let c = (antitile_noise(world_xz / ANTITILE_PERIOD_YD) * 2.0 - vec2<f32>(1.0))
+        + 0.5 * (antitile_noise(world_xz / ANTITILE_PERIOD2_YD + vec2<f32>(17.3, 5.9)) * 2.0 - vec2<f32>(1.0));
     let l = dot(color, vec3<f32>(0.299, 0.587, 0.114));
     let sat = 1.0 + 0.15 * strength * c.y;
     var o = mix(vec3<f32>(l), color, sat);
     o = o * vec3<f32>(1.0 + 0.03 * strength * c.y, 1.0, 1.0 - 0.03 * strength * c.y);
-    return max(o * (1.0 + 0.08 * strength * c.x), vec3<f32>(0.0));
+    return max(o * (1.0 + 0.09 * strength * c.x), vec3<f32>(0.0));
 }
 
 // The second, lower-frequency colour tap of the four layers, weighted like the main colour.
@@ -850,9 +868,11 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
 
         let rdist = distance(rp, view.world_position.xyz);
         let rfade = 1.0 - smoothstep(RELIEF_FADE_START, RELIEF_FADE_END, rdist);
-        let rdepth = max(t.params.w, 0.0) * rfade;
         let to_eye = normalize(view.world_position.xyz - rp);
         let v_ts = vec3<f32>(dot(to_eye, rt), dot(to_eye, rb), dot(to_eye, rn));
+        // MONKEY (relief grazing fade): 0 at a grazing view, 1 from above.
+        let rgraze = smoothstep(RELIEF_GRAZE_LO, RELIEF_GRAZE_HI, v_ts.z);
+        let rdepth = max(t.params.w, 0.0) * rfade * rgraze;
         // The POM hit's height (1 = top, where an un-displaced sample sits).
         var hit_h = 1.0;
         if (relief_pom && rdepth > 1e-5 && v_ts.z > 0.0) {
@@ -861,7 +881,7 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
             let steps = mix(RELIEF_POM_STEPS_MAX, RELIEF_POM_STEPS_MIN, clamp(v_ts.z, 0.0, 1.0));
             let n_steps = u32(steps + 0.5);
             let layer_d = 1.0 / f32(n_steps);
-            let duv = v_ts.xy / max(v_ts.z, 0.1) * rdepth * layer_d;
+            let duv = v_ts.xy / max(v_ts.z, RELIEF_POM_MIN_Z) * rdepth * layer_d;
             var cur_uv = tiled;
             var cur_d = 0.0;
             var cur_map = 1.0 - relief_sample(cur_uv, li, a, relief_layers, relief_gx, relief_gy, hb_on, hb_depth).r.a;
@@ -886,6 +906,8 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
         hb_w = rs.w;
         let nts = relief_normal_ts(relief);
         relief_n = normalize(rt * nts.x + rb * nts.y + rn * nts.z);
+        // MONKEY (relief grazing fade): the tilt fades toward the geometric normal at a grazing view.
+        relief_n = normalize(mix(rn, relief_n, mix(RELIEF_GRAZE_NORMAL_MIN, 1.0, rgraze)));
 
         // Mode 3+: march from the POM hit toward the sun; a crest above the ray shades the SUN arm
         // only. Faded like POM, and by the sun's own shadow weight (0 at night: skipped).
