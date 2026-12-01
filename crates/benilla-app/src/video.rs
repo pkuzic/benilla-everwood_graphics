@@ -659,6 +659,9 @@ pub(crate) struct VideoKnobs<'w> {
     spell_effect_level: ResMut<'w, SpellEffectLevel>,
     ffx: ResMut<'w, benilla_world::ffx_glow::FfxSwitches>,
     widescreen: ResMut<'w, Widescreen>,
+    // MONKEY (frame cap): `maxFPS`'s knob. Optional so a harness without the video plugin still
+    // builds.
+    frame_cap: Option<ResMut<'w, FrameCap>>,
 }
 
 impl VideoKnobs<'_> {
@@ -681,6 +684,7 @@ impl VideoKnobs<'_> {
             spell_effect_level,
             ffx,
             widescreen,
+            frame_cap,
         } = self;
         use benilla_world::view::{FARCLIP_RANGE, MSAA_RANGE};
         let v = ev.num();
@@ -691,6 +695,13 @@ impl VideoKnobs<'_> {
                 None => warn!("cvar gxResolution: unparseable value '{}' ignored", ev.new),
             },
             "gxvsync" => cfg.vsync = ev.flag(),
+            // MONKEY (frame cap): the frame-rate cap, applied by the callback path the options row
+            // and `/console` both take.
+            "maxfps" => {
+                if let Some(cap) = frame_cap.as_deref_mut() {
+                    set_frame_cap(cap, v);
+                }
+            }
             "widescreen" => widescreen.0 = ev.flag(),
             // The reference's polarity: `1` is windowed (the row is "Windowed Mode").
             "gxwindow" => cfg.display = display_from_flag(v),
@@ -965,6 +976,9 @@ impl Plugin for VideoPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SpellEffectLevel>()
             .init_resource::<Widescreen>();
+        // MONKEY (frame cap): the `maxFPS` frame-rate cap, held in `Last`.
+        app.init_resource::<FrameCap>()
+            .add_systems(Last, cap_frame_rate);
         app.init_resource::<VideoConfig>()
             .init_resource::<GxRestarts>()
             .init_resource::<RefreshPacing>()
@@ -987,6 +1001,81 @@ impl Plugin for VideoPlugin {
         #[cfg(windows)]
         app.add_message::<bevy::window::WindowCreated>()
             .add_systems(First, drop_accessibility_adapter);
+    }
+}
+
+/// MONKEY (frame cap): the frame-rate cap, the `maxFPS` CVar (benilla's own; 1.12 has none, the
+/// console's `maxfps` arrived in 2.x). `0` is uncapped, the default. The main loop sleeps out the
+/// rest of each frame's slot in `Last`, so the render thread, which runs one frame behind the main
+/// world, is held to the same rate.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FrameCap(pub(crate) u32);
+
+/// The settable cap: a nonzero value below the floor would make the interface unusable.
+pub(crate) const FRAME_CAP_RANGE: std::ops::RangeInclusive<u32> = 15..=1000;
+
+impl FrameCap {
+    /// A `maxFPS` value to the cap: `0` (or anything not a positive number) is uncapped; the rest
+    /// clamps into [`FRAME_CAP_RANGE`].
+    pub(crate) fn from_cvar(v: f32) -> Self {
+        if !v.is_finite() || v < 1.0 {
+            return Self(0);
+        }
+        let fps = (v.round() as u32).clamp(*FRAME_CAP_RANGE.start(), *FRAME_CAP_RANGE.end());
+        Self(fps)
+    }
+
+    /// One frame's slot, or `None` while uncapped.
+    pub(crate) fn period(self) -> Option<std::time::Duration> {
+        (self.0 > 0).then(|| std::time::Duration::from_secs_f64(1.0 / f64::from(self.0)))
+    }
+}
+
+/// `maxFPS`'s change callback body, run from [`VideoKnobs::on_cvar`].
+fn set_frame_cap(cap: &mut FrameCap, value: f32) {
+    let new = FrameCap::from_cvar(value);
+    if *cap != new {
+        *cap = new;
+        info!("video: frame-rate cap {}", match new.0 {
+            0 => "off".to_string(),
+            fps => format!("{fps} fps"),
+        });
+    }
+}
+
+/// The next frame's deadline: the previous deadline plus one slot, so the cadence holds while the
+/// frames keep up; a frame that overran a whole slot restarts the cadence from now rather than
+/// racing to catch up. Returns `(wait_until, next_deadline)`.
+fn frame_deadline(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    period: std::time::Duration,
+) -> (std::time::Instant, std::time::Instant) {
+    let deadline = match last {
+        Some(d) if d + period > now => d,
+        _ => now,
+    };
+    (deadline, deadline + period)
+}
+
+/// Hold the main loop to [`FrameCap`]: sleep to within a millisecond of the deadline (a coarse OS
+/// sleep can overshoot), then yield until it.
+fn cap_frame_rate(cap: Res<FrameCap>, mut next: Local<Option<std::time::Instant>>) {
+    let Some(period) = cap.period() else {
+        *next = None;
+        return;
+    };
+    let now = std::time::Instant::now();
+    let (wait_until, after) = frame_deadline(*next, now, period);
+    *next = Some(after);
+    let margin = std::time::Duration::from_millis(1);
+    if let Some(rest) = wait_until.checked_duration_since(now) {
+        if rest > margin {
+            std::thread::sleep(rest - margin);
+        }
+        while std::time::Instant::now() < wait_until {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -1929,5 +2018,76 @@ mod tests {
         assert_eq!(parse_resolution("0x600"), None);
         assert_eq!(parse_resolution("1280x"), None);
         assert_eq!(parse_resolution("fullscreen"), None);
+    }
+
+    /// MONKEY (frame cap): `maxFPS` 0 is uncapped; a value clamps into the settable range.
+    #[test]
+    fn max_fps_zero_is_uncapped_and_values_clamp() {
+        assert_eq!(FrameCap::from_cvar(0.0), FrameCap(0));
+        assert_eq!(FrameCap::from_cvar(-5.0), FrameCap(0));
+        assert_eq!(FrameCap::from_cvar(f32::NAN), FrameCap(0));
+        assert_eq!(FrameCap::from_cvar(60.0), FrameCap(60));
+        assert_eq!(FrameCap::from_cvar(59.6), FrameCap(60));
+        assert_eq!(FrameCap::from_cvar(3.0), FrameCap(15), "a cap the interface survives");
+        assert_eq!(FrameCap::from_cvar(99_999.0), FrameCap(1000));
+        assert_eq!(FrameCap(0).period(), None);
+        assert_eq!(
+            FrameCap(50).period(),
+            Some(std::time::Duration::from_millis(20))
+        );
+    }
+
+    /// MONKEY (frame cap): a `maxFPS` write reaches the cap through the callback path the options row
+    /// and `/console` use, not only through a triggered event.
+    #[test]
+    fn set_frame_cap_follows_the_cvar_value() {
+        let mut cap = FrameCap::default();
+        set_frame_cap(&mut cap, 60.0);
+        assert_eq!(cap, FrameCap(60));
+        set_frame_cap(&mut cap, 0.0);
+        assert_eq!(cap, FrameCap(0));
+    }
+
+    /// MONKEY (frame cap): the deadlines keep a steady cadence while frames keep up, and a frame
+    /// that overran its slot restarts the cadence instead of racing to catch up.
+    #[test]
+    fn the_frame_cap_keeps_cadence_and_never_races_after_a_stall() {
+        use std::time::{Duration, Instant};
+        let p = Duration::from_millis(20);
+        let t0 = Instant::now();
+        // First frame: nothing to wait for.
+        let (wait, next) = frame_deadline(None, t0, p);
+        assert_eq!((wait, next), (t0, t0 + p));
+        // A quick frame waits out its slot.
+        let (wait, next2) = frame_deadline(Some(next), t0 + Duration::from_millis(5), p);
+        assert_eq!(wait, t0 + p);
+        assert_eq!(next2, t0 + 2 * p);
+        // A frame a little late keeps the cadence (no wait, the next deadline one slot on).
+        let (wait, next3) = frame_deadline(Some(next2), t0 + Duration::from_millis(45), p);
+        assert_eq!(wait, t0 + 2 * p);
+        assert_eq!(next3, t0 + 3 * p);
+        // A stall past a whole slot restarts from now.
+        let late = t0 + Duration::from_millis(200);
+        let (wait, next4) = frame_deadline(Some(next3), late, p);
+        assert_eq!((wait, next4), (late, late + p));
+    }
+
+    /// MONKEY (frame cap): the cap is held in `Last`: an app at 50 fps cannot run 10 frames in
+    /// much under 180 ms.
+    #[test]
+    fn a_capped_app_runs_no_faster_than_its_cap() {
+        let mut app = App::new();
+        app.insert_resource(FrameCap(50))
+            .add_systems(Last, cap_frame_rate);
+        app.update();
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            app.update();
+        }
+        let took = start.elapsed();
+        assert!(
+            took >= std::time::Duration::from_millis(180),
+            "10 frames at 50 fps took {took:?}"
+        );
     }
 }

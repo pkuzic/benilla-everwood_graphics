@@ -1382,6 +1382,13 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "0",
         "benilla's own: how a render scale below 1 is upscaled, 0 Bilinear / 1 FSR (EASU + RCAS)",
     ),
+    // MONKEY (frame cap): benilla's own frame-rate cap, "0" uncapped. The knob is
+    // [`crate::video::FrameCap`], clamped to `FRAME_CAP_RANGE`. Not latched: it applies live.
+    ours(
+        "maxFPS",
+        "0",
+        "benilla's own — 1.12 has no frame-rate cap; the console's `maxfps` arrived in 2.x",
+    ),
     // MONKEY (perf 1115): RCAS attenuation in stops (FSR 1's unit): 0 sharpest, 2 weakest.
     ours(
         "upscalerSharpness",
