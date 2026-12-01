@@ -357,6 +357,11 @@ pub(crate) struct Placements {
     unsettled: bevy::platform::collections::HashSet<u32>,
     /// MONKEY (farres): the spawner left a near half this frame; the ring rescans at once.
     far_fresh: bool,
+    /// MONKEY (perf P1): bumped whenever the SET of spawned WMO placements can have
+    /// changed (a WMO spawns, is retired as failed, is un-spawned by the residency repair, or a
+    /// spawned one is released). `sync_interior_volumes` rebuilds [`WmoResidency`] only on a new
+    /// value, instead of walking every placement each frame.
+    wmo_epoch: u64,
 }
 
 impl Placements {
@@ -1520,6 +1525,7 @@ fn monkey_repair_wmo_residency(
         p.doodads.clear();
         p.portal_instance = None;
         p.spawned = false;
+        placements.wmo_epoch += 1; // MONKEY (perf P1): the building is no longer resident
         placements.pending_spawns += 1;
         state.settled = false;
         progress.complete = false;
@@ -1842,9 +1848,23 @@ fn rescatter_clutter(
     }
 }
 
-/// Mirror the spawned WMO placements into [`WmoResidency`] each frame, so the interior classifier
-/// re-tests when a building streams in or out; rebuilt whole, as few WMOs are resident.
-fn sync_interior_volumes(placements: Res<Placements>, mut vols: ResMut<WmoResidency>) {
+/// Mirror the spawned WMO placements into [`WmoResidency`], so the interior classifier re-tests
+/// when a building streams in or out; rebuilt whole, as few WMOs are resident.
+///
+/// MONKEY (perf P1): only when [`Placements::wmo_epoch`] moved (it walked every
+/// placement and built a set EVERY frame, ~0.15 ms at High), plus a safety rebuild every
+/// [`RESIDENCY_RESYNC_FRAMES`] frames so a missed bump can only ever delay, never lose, a change.
+fn sync_interior_volumes(
+    placements: Res<Placements>,
+    mut vols: ResMut<WmoResidency>,
+    mut seen: Local<Option<(u64, u32)>>,
+) {
+    let (last_epoch, since) = seen.unwrap_or((u64::MAX, 0));
+    if last_epoch == placements.wmo_epoch && since < RESIDENCY_RESYNC_FRAMES {
+        *seen = Some((last_epoch, since + 1));
+        return;
+    }
+    *seen = Some((placements.wmo_epoch, 0));
     vols.update(
         placements
             .by_id
@@ -1855,6 +1875,9 @@ fn sync_interior_volumes(placements: Res<Placements>, mut vols: ResMut<WmoReside
             }),
     );
 }
+
+/// Frames between the safety rebuilds of [`WmoResidency`] when no spawn/release bumped the epoch.
+const RESIDENCY_RESYNC_FRAMES: u32 = 240;
 
 /// Hand the dead tile's surviving M2 placements to a still-loaded referrer and queue a respawn:
 /// their merged batches and welded hulls live with the owner tile and died with it. Only with the
@@ -1961,6 +1984,9 @@ fn release_placement(
     };
     if drop_it {
         if let Some(mut p) = placements.by_id.remove(&uid) {
+            if p.spawned && matches!(p.model, ModelHandle::Wmo(_)) {
+                placements.wmo_epoch += 1; // MONKEY (perf P1): a resident building leaves
+            }
             // Its unspawned model and props leave the pending count with it.
             placements.pending_spawns -=
                 usize::from(!p.spawned) + p.doodads.iter().filter(|d| !d.spawned).count();
@@ -2203,6 +2229,54 @@ mod straddler_tests {
             .run_system_once(monkey_repair_wmo_residency)
             .unwrap();
         assert_eq!(app.world().resource::<Placements>().pending_spawns, 0);
+    }
+
+    // MONKEY (perf P1): the residency mirror runs on an epoch move, not every frame.
+    #[test]
+    fn monkey_residency_sync_runs_only_when_the_epoch_moves() {
+        let mut app = App::new();
+        app.init_resource::<Placements>()
+            .init_resource::<WmoResidency>()
+            .add_systems(Update, sync_interior_volumes);
+        let key = monkey_wmo_placement_key(1);
+        let mut p = straddler((0, 0), vec![]);
+        p.model = ModelHandle::Wmo(Default::default());
+        {
+            let mut pl = app.world_mut().resource_mut::<Placements>();
+            pl.by_id.insert(key, p);
+            pl.wmo_epoch += 1;
+        }
+        app.update();
+        assert_eq!(app.world().resource::<WmoResidency>().generation(), 1);
+        // Same epoch: even a changed table is not walked (proves "no change -> no work").
+        app.world_mut().resource_mut::<Placements>().by_id.clear();
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<WmoResidency>().generation(), 1);
+        // Epoch moves: the rebuild sees the building gone, as the old per-frame walk would.
+        app.world_mut().resource_mut::<Placements>().wmo_epoch += 1;
+        app.update();
+        assert_eq!(app.world().resource::<WmoResidency>().generation(), 2);
+    }
+
+    #[test]
+    fn monkey_residency_safety_resync_catches_a_missed_bump() {
+        let mut app = App::new();
+        app.init_resource::<Placements>()
+            .init_resource::<WmoResidency>()
+            .add_systems(Update, sync_interior_volumes);
+        app.update();
+        let key = monkey_wmo_placement_key(1);
+        let mut p = straddler((0, 0), vec![]);
+        p.model = ModelHandle::Wmo(Default::default());
+        app.world_mut()
+            .resource_mut::<Placements>()
+            .by_id
+            .insert(key, p); // no epoch bump
+        for _ in 0..=RESIDENCY_RESYNC_FRAMES + 1 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<WmoResidency>().generation(), 1);
     }
 
     fn run_handoff(world: &mut World, dead: (i32, i32), uids: Vec<u32>, merge_on: bool) {

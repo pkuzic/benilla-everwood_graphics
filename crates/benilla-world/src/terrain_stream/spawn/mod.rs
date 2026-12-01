@@ -71,6 +71,7 @@ fn retire_failed_placements(placements: &mut Placements, asset_server: &AssetSer
     let Placements {
         by_id,
         pending_spawns,
+        wmo_epoch,
         ..
     } = placements;
     let failed = |id: bevy::asset::UntypedAssetId| {
@@ -89,6 +90,7 @@ fn retire_failed_placements(placements: &mut Placements, asset_server: &AssetSer
             if let Some(path) = failed(id) {
                 warn!("placement model {path} failed to load: nothing spawned");
                 p.spawned = true;
+                *wmo_epoch += 1; // MONKEY (perf P1): resident-set input changed
                 *pending_spawns -= 1;
             }
         }
@@ -157,6 +159,7 @@ pub(super) fn spawn_loaded_placements(
         materials: mat_cache,
         pending_spawns,
         far_fresh,
+        wmo_epoch,
         ..
     } = placements;
     // MONKEY (farres): set when this pass left a near half for the ring to realise.
@@ -382,6 +385,7 @@ pub(super) fn spawn_loaded_placements(
                                 "placement {unique_id}: its WMO failed to load — spawning nothing"
                             );
                             p.spawned = true;
+                            *wmo_epoch += 1; // MONKEY (perf P1): resident-set input changed
                             *pending_spawns -= 1;
                             activity.placements_spawned += 1;
                         }
@@ -675,6 +679,9 @@ pub(super) fn spawn_loaded_placements(
                 }
             };
             p.spawned = true;
+            if matches!(p.model, ModelHandle::Wmo(_)) {
+                *wmo_epoch += 1; // MONKEY (perf P1): a building became resident
+            }
             p.entities = entities;
             p.root_entities = p.entities.len();
             // The model landed; a WMO's just-resolved props join the pending count.
