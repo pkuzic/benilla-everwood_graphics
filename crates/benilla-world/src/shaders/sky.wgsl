@@ -280,9 +280,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         let out = sky_fx::linear_to_srgb(lin) + vec3<f32>(sky_fx::dither_tri(in.position.xy));
         // The horizon is already in: skip the Classic-path tail.
-        // GFX (forever atmosphere): with the glow on, the sun's core keeps its HDR excess (up to 4)
+        // GFX (forever atmosphere): with the glow on, the sun's core keeps its HDR excess (up to 2)
         // for the bloom; off, the clamp is the old one.
-        let sky_max = select(1.0, 4.0, atmos_glow > 0.0);
+        let sky_max = select(1.0, 2.0, atmos_glow > 0.0);
         return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(sky_max)), 1.0);
     }
 #endif
@@ -308,7 +308,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         * smoothstep(-0.12, 0.02, dir.y);
     let sky_out = rgb * bow.a + bow.rgb + lightning_sky(dir) * glow_w;
     if (atmos_classic > 0.0) {
-        return vec4<f32>(min(sky_out + sky.mf_fog_b.rgb * atmos_classic, vec3<f32>(4.0)), 1.0);
+        return vec4<f32>(min(sky_out + sky.mf_fog_b.rgb * atmos_classic, vec3<f32>(2.0)), 1.0);
     }
     return vec4<f32>(min(sky_out, vec3<f32>(1.0)), 1.0);
 }

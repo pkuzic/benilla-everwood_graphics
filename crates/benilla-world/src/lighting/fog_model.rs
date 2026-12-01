@@ -115,9 +115,33 @@ fn atmos_env_override() -> Option<u8> {
 
 /// GFX (forever atmosphere): the sun-fog lobe while `atmosphere` is on — strength floor, the
 /// cosine it starts at (wider than the derived 0.4), and how far its colour leans to the sun.
-const ATMOS_SUN_FOG_STRENGTH: [f32; 2] = [0.55, 0.75];
+const ATMOS_SUN_FOG_STRENGTH: [f32; 2] = [0.45, 0.6];
 const ATMOS_SUN_FOG_ANGLE: f32 = 0.0;
 const ATMOS_SUN_FOG_LEAN: f32 = 0.75;
+
+/// GFX (forever atmosphere): tier 2's strength (tier 1 = 1.0).
+pub const ATMOS_STRONG: f32 = 1.6;
+
+/// GFX (forever atmosphere): `WOW_ATMOS_GAIN=<f>`, a session multiplier on the strength for
+/// side-by-side tuning captures (default 1).
+fn atmos_gain() -> f32 {
+    static ENV: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("WOW_ATMOS_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(1.0, |v| v.clamp(0.0, 8.0))
+    })
+}
+
+/// GFX (forever atmosphere): the packed strength of a tier (0 = off).
+pub fn atmosphere_strength(tier: u8) -> f32 {
+    match tier {
+        0 => 0.0,
+        1 => atmos_gain(),
+        _ => ATMOS_STRONG * atmos_gain(),
+    }
+}
 
 /// GFX (forever atmosphere): the band as `atmosphere` reshapes it. Tier 0 returns `band` as is.
 pub fn atmosphere_band(band: &FogBand, l: &WowLighting, tier: u8) -> FogBand {
@@ -316,7 +340,7 @@ pub(super) fn update_fog_model(
     let band = atmosphere_band(&band, &lighting, tier);
     let mut next = *frame;
     fill_frame(&mut next, setting.0, &lighting, &band);
-    next.atmosphere = tier;
+    next.atmosphere = atmosphere_strength(tier);
     // MONKEY (leftovers): a `0x10` skybox fades the sun-fog lobe out by its weight.
     let no_sun = sky.map_or(0.0, |s| s.flag_weight(benilla_formats::SKYBOX_NO_SUN_FOG));
     next.sun_fog_strength *= 1.0 - no_sun.clamp(0.0, 1.0);

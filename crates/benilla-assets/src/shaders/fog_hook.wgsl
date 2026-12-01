@@ -56,21 +56,33 @@ fn fog_is_modern(sel_row: vec4<f32>) -> bool {
     return sel_row.x > 0.5;
 }
 
-// GFX (forever atmosphere): cvar `atmosphere` (CPU half `lighting/fog_model.rs`). The tier rides
-// `fog_d.y` as `sun_fog_angle + 4 * tier` (`monkey_frame::ATMOS_LANE_STEP`; the light blob has no
-// free lane). Tier 0 decodes to the angle exactly, so every pre-existing path is bit-identical.
+// GFX (forever atmosphere): cvar `atmosphere` (CPU half `lighting/fog_model.rs`). Its STRENGTH
+// rides `fog_d.y` as `sun_fog_angle + 4 * n`, `n = round(strength * 16)`
+// (`monkey_frame::ATMOS_LANE_STEP` / `ATMOS_LANE_UNITS`; the light blob has no free lane). Off packs
+// n = 0, which decodes to the angle exactly, so every pre-existing path is bit-identical.
 // On (Modern only): a distance haze over the scene (aerial perspective, optical depth `k` at the
 // scene fog end) plus a Mie-like forward-scatter glow toward the sun in the haze, the fog and the
 // sky. The glow is added in gamma and may pass 1.0 near the sun, which the HDR bloom picks up.
 const FOG_ATMOS_STEP: f32 = 4.0;
+const FOG_ATMOS_UNITS: f32 = 16.0;
+// Glow gain and haze share at strength 1 (tier 1); the haze share is capped.
+const FOG_ATMOS_GLOW: f32 = 0.5;
+const FOG_ATMOS_HAZE: f32 = 0.32;
+const FOG_ATMOS_HAZE_MAX: f32 = 0.7;
+const FOG_ATMOS_K: f32 = 1.8;
 
-fn fog_atmos_tier(sel_row: vec4<f32>) -> f32 {
+fn fog_atmos_lane(sel_row: vec4<f32>) -> f32 {
     return floor((sel_row.y + 2.0) / FOG_ATMOS_STEP);
 }
 
-// The sun-fog cosine threshold with the tier stripped.
+// The atmosphere strength (0 = off).
+fn fog_atmos_tier(sel_row: vec4<f32>) -> f32 {
+    return fog_atmos_lane(sel_row) / FOG_ATMOS_UNITS;
+}
+
+// The sun-fog cosine threshold with the strength stripped.
 fn fog_sun_angle(sel_row: vec4<f32>) -> f32 {
-    return sel_row.y - FOG_ATMOS_STEP * fog_atmos_tier(sel_row);
+    return sel_row.y - FOG_ATMOS_STEP * fog_atmos_lane(sel_row);
 }
 
 // Henyey-Greenstein normalised to 1 toward the sun.
@@ -79,28 +91,27 @@ fn fog_hg_norm(c: f32, g: f32) -> f32 {
     return pow((1.0 - g) * (1.0 - g) / a, 1.5);
 }
 
-// The forward-scatter glow weight along unit `dir` (0 = off / night, ~1+ at the sun).
+// The forward-scatter glow weight along unit `dir` (0 = off / night, ~strength/2 at the sun).
 fn fog_atmos_glow(dir: vec3<f32>, sel_row: vec4<f32>) -> f32 {
-    let tier = fog_atmos_tier(sel_row);
-    if (tier < 0.5) {
+    let s = fog_atmos_tier(sel_row);
+    if (s <= 0.0) {
         return 0.0;
     }
     let sun = fog_oct_decode(sel_row.zw);
     let day = smoothstep(-0.1, 0.05, sun.y);
     let c = dot(dir, sun);
-    let mie = 0.55 * fog_hg_norm(c, 0.72) + 0.45 * fog_hg_norm(c, 0.93);
-    return select(0.85, 1.3, tier > 1.5) * day * mie;
+    let mie = 0.6 * fog_hg_norm(c, 0.7) + 0.4 * fog_hg_norm(c, 0.92);
+    return FOG_ATMOS_GLOW * s * day * mie;
 }
 
-// The haze's share (0..1) at radial distance `d` for scene fog end `end`.
+// The haze's share (0..FOG_ATMOS_HAZE_MAX) at radial distance `d` for scene fog end `end`.
 fn fog_atmos_haze(d: f32, end: f32, sel_row: vec4<f32>) -> f32 {
-    let tier = fog_atmos_tier(sel_row);
-    if (tier < 0.5) {
+    let s = fog_atmos_tier(sel_row);
+    if (s <= 0.0) {
         return 0.0;
     }
-    let strong = tier > 1.5;
-    let k = select(1.7, 2.6, strong);
-    return select(0.45, 0.62, strong) * (1.0 - exp(-k * d / max(end, 1.0)));
+    let share = min(FOG_ATMOS_HAZE * s, FOG_ATMOS_HAZE_MAX);
+    return share * (1.0 - exp(-FOG_ATMOS_K * d / max(end, 1.0)));
 }
 
 // MONKEY (fog): the Modern fog colour seen along unit `dir` at radial distance `d` (yd), from the
@@ -204,7 +215,7 @@ fn fog_sample(
         var survival = fog_modern_survival(span, d, world_pos.y, mf.fog_a);
         // GFX (forever atmosphere): the haze layer in front of the fog, lit toward the sun. The
         // haze and the fog share one colour, so the two layers fold into one (colour, survival).
-        if (fog_atmos_tier(mf.fog_d) > 0.5) {
+        if (fog_atmos_tier(mf.fog_d) > 0.0) {
             survival = survival * (1.0 - fog_atmos_haze(d, mf.fog_d.x, mf.fog_d));
             if (scene_colour) {
                 rgb = rgb + mf.fog_b.rgb * fog_atmos_glow(dir, mf.fog_d);

@@ -54,11 +54,29 @@ fn env_override() -> Option<u8> {
 }
 
 /// The tier's uniform: `[tier, gain, threshold, knee]`. Thresholds are in the scene's gamma units.
+/// `WOW_SOFT_GLOW_TUNE=gain,threshold,knee` replaces the tier's three numbers for a session
+/// (side-by-side tuning captures).
 fn params(tier: u32) -> [f32; 4] {
-    match tier {
-        1 => [1.0, 0.32, 0.78, 0.22],
-        _ => [2.0, 0.5, 0.7, 0.28],
+    let base = match tier {
+        1 => [1.0, 0.18, 0.86, 0.2],
+        _ => [2.0, 0.28, 0.8, 0.25],
+    };
+    match tune_override() {
+        Some([g, t, k]) => [base[0], g, t, k.max(0.01)],
+        None => base,
     }
+}
+
+fn tune_override() -> Option<[f32; 3]> {
+    static ENV: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let v: Vec<f32> = std::env::var("WOW_SOFT_GLOW_TUNE")
+            .ok()?
+            .split(',')
+            .filter_map(|x| x.trim().parse().ok())
+            .collect();
+        (v.len() == 3).then(|| [v[0], v[1], v[2]])
+    })
 }
 
 impl Plugin for SoftGlowPlugin {
