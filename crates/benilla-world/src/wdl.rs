@@ -68,6 +68,19 @@ impl WdlStreamer {
     }
 }
 
+impl WdlStreamer {
+    /// The shared ring material, which the far-building silhouettes draw with (MONKEY, far
+    /// silhouettes): its shader is the far band's law (depth behind the wall, flat fog colour).
+    pub(crate) fn material(&self) -> Handle<WdlMaterial> {
+        self.material.clone()
+    }
+
+    /// The present WDL tiles within `radius` of a world position (the ring window).
+    pub(crate) fn tiles_in_ring(&self, world_x: f32, world_y: f32, radius: u32) -> Vec<(u32, u32)> {
+        self.wdl.tiles_in_ring(world_x, world_y, radius)
+    }
+}
+
 /// Marks a spawned WDL tile.
 #[derive(Component)]
 struct WdlTile;

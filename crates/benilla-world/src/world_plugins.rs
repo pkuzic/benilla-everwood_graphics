@@ -112,6 +112,8 @@ impl PluginGroup for WorldPlugins {
             .add(crate::clutter::ClutterPlugin)
             // Distant low-detail terrain (WDL): the fogged horizon hills beyond the streamed tiles.
             .add(crate::wdl::WdlPlugin)
+            // MONKEY (far silhouettes): big WMO bounds beyond farclip as fog-flat boxes.
+            .add(crate::far_silhouette::FarSilhouettePlugin)
             // Liquid: animated lake/river/ocean water surfaces (MCLQ), spawned with their tile.
             .add(crate::liquid::LiquidPlugin)
             .add(crate::particles::ParticlePlugin)

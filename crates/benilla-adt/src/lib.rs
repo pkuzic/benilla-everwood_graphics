@@ -468,6 +468,40 @@ fn read_modf(data: &[u8]) -> Result<Vec<WmoPlacement>> {
     Ok(out)
 }
 
+/// MONKEY (far silhouettes): one MODF entry's placement and its stored world bounding box, in the
+/// file's own axes (position `[x, up, z]`, box `lower` / `upper`), the far-building pass's input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmoBounds {
+    pub unique_id: u32,
+    pub name_id: u32,
+    pub position: [f32; 3],
+    pub lower: [f32; 3],
+    pub upper: [f32; 3],
+}
+
+/// MONKEY (far silhouettes): every MODF entry of a tile with its bounding box, WITHOUT the MCNK and
+/// MCRF work of [`parse_adt`] (a far tile's chunks are never drawn in detail). Unlike `parse_adt`
+/// this does not filter to MCRF-referenced entries: a far building that only a chunk of a
+/// neighbouring tile references is still on the skyline.
+pub fn parse_modf_bounds(b: &[u8]) -> Result<Vec<WmoBounds>> {
+    let version_size = b.u32_at(4).ok_or(Error::Truncated("MVER"))? as usize;
+    let mhdr = 16 + version_size;
+    let modf = b.u32_at(mhdr + 0x20).ok_or(Error::Truncated("MHDR"))?;
+    let data = mhdr_record(b, mhdr, modf);
+    let mut out = Vec::new();
+    for r in data.as_chunks::<64>().0 {
+        let f = |at: usize| r.f32_at(at).ok_or(Error::Truncated("MODF"));
+        out.push(WmoBounds {
+            unique_id: r.u32_at(4).ok_or(Error::Truncated("MODF"))?,
+            name_id: r.u32_at(0).ok_or(Error::Truncated("MODF"))?,
+            position: [f(8)?, f(12)?, f(16)?],
+            lower: [f(32)?, f(36)?, f(40)?],
+            upper: [f(44)?, f(48)?, f(52)?],
+        });
+    }
+    Ok(out)
+}
+
 /// Parse one MCNK: the 128-byte header, then the sub-chunks at the header's offsets.
 fn read_mcnk(data: &[u8]) -> Result<McnkChunk> {
     if data.len() < 128 {
@@ -793,6 +827,30 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> Result<ParsedAdt> {
         parse_adt(&mut Cursor::new(bytes))
+    }
+
+    #[test]
+    fn modf_bounds_reads_the_box_without_any_mcnk() {
+        let mut modf = vec![0u8; 64];
+        modf[4..8].copy_from_slice(&77u32.to_le_bytes());
+        for (i, v) in [1.0f32, 2.0, 3.0].iter().enumerate() {
+            modf[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [-5.0f32, -6.0, -7.0, 8.0, 9.0, 10.0].iter().enumerate() {
+            modf[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let b = Tile {
+            modf,
+            ..Tile::default()
+        }
+        .bytes();
+        let got = parse_modf_bounds(&b).expect("parses");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].unique_id, 77);
+        assert_eq!(got[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(got[0].lower, [-5.0, -6.0, -7.0]);
+        assert_eq!(got[0].upper, [8.0, 9.0, 10.0]);
+        assert!(parse_modf_bounds(&[0u8; 3]).is_err());
     }
 
     #[test]

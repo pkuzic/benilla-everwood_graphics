@@ -343,6 +343,8 @@ pub use terrain::{
     load_tiles_around, mcsh_shadowed_at, modf_world_box, terrain_height_at, triangle_z_at,
     ChunkMesh, Doodad, MapTiles, TileMesh, WmoInstance, ALPHA_MAP_SIZE, CHUNK_SIZE, MAP_CENTER,
     SHADOW_MAP_SIZE, STORMWIND_XY, TERRAIN_LAYER_TILES, TILE_SIZE,
+    // MONKEY (far silhouettes)
+    far_box_from_modf, load_far_wmo_boxes, FarWmoBox,
 };
 mod wdl;
 /// World (x, y) to ADT tile `(col, row)`; minimap `map<X>_<Y>.blp` names use the same order.

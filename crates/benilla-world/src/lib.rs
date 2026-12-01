@@ -170,6 +170,7 @@ pub mod vis_chain;
 pub mod water_fx;
 pub use water_fx::{WaterFoamKind, WaterFoamSpawn}; // MONKEY: plugin foam messages.
 pub mod wdl;
+pub mod far_silhouette; // MONKEY (far silhouettes): fog-flat far WMO boxes beyond farclip
 pub mod weather;
 pub mod snow_cover; // MONKEY (snow cover): fresh-snow accumulation for the surface shaders
 pub mod wind; // MONKEY (wind): shared stateless gust/veer field and foliage quality gate

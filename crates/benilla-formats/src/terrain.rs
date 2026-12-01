@@ -672,9 +672,71 @@ pub fn load_tiles_around(
     Ok(out)
 }
 
+/// MONKEY (far silhouettes): a placed WMO's stored bounding box in WoW world axes (X north, Y west,
+/// Z up), `lower <= upper` on every axis. The far-building pass draws it as a flat silhouette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FarWmoBox {
+    pub unique_id: u32,
+    pub lower: [f32; 3],
+    pub upper: [f32; 3],
+}
+
+/// MODF bounds (file axes `[x, up, z]`, the ADT's corner origin) to a world-axes box, the same
+/// transform as a placement position (`X = C - z`, `Y = C - x`, `Z = up`), min/max re-ordered
+/// because the flip swaps which corner is lower. `None` for a non-finite box.
+pub fn far_box_from_modf(b: &benilla_adt::WmoBounds) -> Option<FarWmoBox> {
+    const MAP_CENTER: f32 = 32.0 * TILE_SIZE;
+    let c = |p: [f32; 3]| [MAP_CENTER - p[2], MAP_CENTER - p[0], p[1]];
+    let (a, d) = (c(b.lower), c(b.upper));
+    if !a.iter().chain(d.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(FarWmoBox {
+        unique_id: b.unique_id,
+        lower: [a[0].min(d[0]), a[1].min(d[1]), a[2].min(d[2])],
+        upper: [a[0].max(d[0]), a[1].max(d[1]), a[2].max(d[2])],
+    })
+}
+
+/// MONKEY (far silhouettes): the WMO bounding boxes of one ADT tile, read straight from its MODF
+/// (no chunk parse). A tile with no ADT is an error the caller treats as empty.
+pub fn load_far_wmo_boxes(
+    chain: &Chain,
+    map: &str,
+    tile_x: u32,
+    tile_y: u32,
+) -> Result<Vec<FarWmoBox>> {
+    let path = format!("World\\Maps\\{map}\\{map}_{tile_x}_{tile_y}.adt");
+    let bytes = chain
+        .read(&path)
+        .with_context(|| format!("reading {path}"))?;
+    let bounds = benilla_adt::parse_modf_bounds(&bytes)
+        .map_err(|e| anyhow::anyhow!("MODF of {path}: {e}"))?;
+    Ok(bounds.iter().filter_map(far_box_from_modf).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MONKEY (far silhouettes): the flip re-orders min and max, and a NaN box is dropped.
+    #[test]
+    fn far_box_flips_axes_and_reorders_min_max() {
+        let b = benilla_adt::WmoBounds {
+            unique_id: 9,
+            name_id: 0,
+            position: [0.0; 3],
+            lower: [100.0, 5.0, 200.0],
+            upper: [130.0, 45.0, 220.0],
+        };
+        let c = 32.0 * super::TILE_SIZE;
+        let f = super::far_box_from_modf(&b).expect("finite");
+        assert_eq!(f.lower, [c - 220.0, c - 130.0, 5.0]);
+        assert_eq!(f.upper, [c - 200.0, c - 100.0, 45.0]);
+        let mut bad = b;
+        bad.upper[1] = f32::NAN;
+        assert!(super::far_box_from_modf(&bad).is_none());
+    }
 
     /// The box comes out ordered on every axis, each world axis from its file axis as the
     /// placement's position is (`0x695650`).
