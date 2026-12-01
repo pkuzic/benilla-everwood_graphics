@@ -45,6 +45,7 @@ pub(crate) struct CvarCallbacks<'w> {
     realmlist: Option<ResMut<'w, crate::realmlist::Realmlist>>,
     gamma: Option<ResMut<'w, crate::ui_gamma::DisplayGamma>>,
     render_scale: Option<ResMut<'w, crate::world_backdrop::RenderScale>>,
+    upscaler: Option<ResMut<'w, benilla_world::ffx_glow::Upscaler>>, // MONKEY (perf 1115)
     shadows: Option<ResMut<'w, crate::blob_shadow::ShadowSettings>>,
     violence: Option<ResMut<'w, crate::creature_anim::blood::ViolenceLevel>>,
     // MONKEY (graphics programme): the programme's own knobs, whose callbacks used to be
@@ -138,6 +139,10 @@ impl CvarCallbacks<'_> {
         }
         if let Some(k) = self.render_scale.as_mut() {
             crate::world_backdrop::on_cvar(ev, k.reborrow());
+        }
+        // MONKEY (perf 1115): `upscaler`, `upscalerSharpness`.
+        if let Some(k) = self.upscaler.as_mut() {
+            crate::world_backdrop::on_upscaler_cvar(ev, k.reborrow());
         }
         if let Some(k) = self.shadows.as_mut() {
             crate::blob_shadow::on_cvar(ev, k.reborrow());

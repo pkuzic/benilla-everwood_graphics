@@ -262,9 +262,41 @@ pub(crate) fn on_cvar(
     }
 }
 
+/// MONKEY (perf 1115): the `upscaler` and `upscalerSharpness` rows onto
+/// [`benilla_world::ffx_glow::Upscaler`] (live; the combine reads it per frame).
+pub(crate) fn on_upscaler_cvar(
+    ev: &crate::cvars::CvarChanged,
+    mut up: bevy::prelude::Mut<'_, benilla_world::ffx_glow::Upscaler>,
+) {
+    if ev.is("upscaler") {
+        let want = if ev.num() >= 0.5 { 1 } else { 0 };
+        if up.mode != want {
+            up.mode = want;
+        }
+    } else if ev.is("upscalerSharpness") {
+        let want = ev.num().clamp(0.0, 2.0);
+        if up.sharpness != want {
+            up.sharpness = want;
+        }
+    }
+}
+
+/// MONKEY (perf 1115): the upscaler's scale is the render scale the world is actually drawn at.
+fn sync_upscaler_scale(
+    scale: Res<RenderScale>,
+    mut up: ResMut<benilla_world::ffx_glow::Upscaler>,
+) {
+    let want = scale.0.clamp(*RENDER_SCALE_RANGE.start(), *RENDER_SCALE_RANGE.end());
+    if up.scale != want {
+        up.scale = want;
+    }
+}
+
 impl Plugin for WorldBackdropPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderScale>()
+            .init_resource::<benilla_world::ffx_glow::Upscaler>() // MONKEY (perf 1115)
+            .add_systems(Update, sync_upscaler_scale) // MONKEY (perf 1115)
             .add_systems(Startup, setup_backdrop)
             .add_systems(
                 Update,

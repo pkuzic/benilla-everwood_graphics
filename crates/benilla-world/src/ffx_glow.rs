@@ -737,6 +737,43 @@ fn dither_armed(cvar: bool) -> f32 {
     }
 }
 
+/// MONKEY (perf 1115): the world upscaler of a render scale below 1 (cvars `upscaler`,
+/// `upscalerSharpness`; `scale` is synced from benilla-app's `RenderScale`). `mode` 0 is the
+/// combine's old bilinear read exactly; 1 is FSR 1 (EASU + RCAS, `ffx_glow.wgsl`). It is armed
+/// only while `scale < 1`: at 1 and above the combine is the old path bit for bit.
+#[derive(Resource, Clone, Copy, PartialEq, Debug, ExtractResource)]
+pub struct Upscaler {
+    /// 0 bilinear, 1 FSR.
+    pub mode: u8,
+    /// RCAS attenuation in stops, FSR 1's own unit: 0 is the sharpest, 2 the weakest, the
+    /// published default 0.2.
+    pub sharpness: f32,
+    /// The world render scale (render size / window size).
+    pub scale: f32,
+}
+
+impl Default for Upscaler {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            sharpness: 0.2,
+            scale: 1.0,
+        }
+    }
+}
+
+impl Upscaler {
+    /// Whether the combine runs EASU + RCAS this frame.
+    pub fn armed(&self) -> bool {
+        self.mode == 1 && self.scale < 1.0
+    }
+
+    /// The RCAS lobe multiplier `2^-stops`, as the FSR 1 reference computes it on the CPU.
+    pub fn rcas_attenuation(&self) -> f32 {
+        (-self.sharpness.clamp(0.0, 2.0)).exp2()
+    }
+}
+
 /// One view's combine uniform: the zone glow × [`FfxGlow::gain_scale`], the death gate and haze of
 /// its pass pair, the dither arm, then the wave phases, written every frame so the clock runs free.
 /// A pair whose pass is switched off ([`FfxSwitches`]) leaves the scene as it was drawn: no glow,
@@ -765,8 +802,8 @@ fn combine_uniform(
         0.0, // MONKEY (p0 skyDither): the dither arm, set by `live_combine` from [`SkyDither`]
         wave.phase1,
         wave.phase2,
-        0.0,
-        0.0,
+        0.0, // MONKEY (perf 1115): FSR armed, set by `live_combine` from [`Upscaler`]
+        0.0, // MONKEY (perf 1115): RCAS attenuation
     ]
 }
 
@@ -988,6 +1025,11 @@ fn live_combine(world: &World, glow: &FfxGlow) -> ([f32; 8], bool) {
     // MONKEY (p0 skyDither): the dither lane, from the cvar (or the old env switch).
     let mut uniform = uniform;
     uniform[3] = dither_armed(world.get_resource::<SkyDither>().is_some_and(|d| d.0));
+    // MONKEY (perf 1115): FSR lanes (`wave.zw`): armed flag, RCAS attenuation.
+    if let Some(up) = world.get_resource::<Upscaler>().filter(|u| u.armed()) {
+        uniform[6] = 1.0;
+        uniform[7] = up.rcas_attenuation();
+    }
     (uniform, wave_armed(glow.state, wave, player))
 }
 
@@ -1174,6 +1216,7 @@ impl Plugin for FfxGlowPlugin {
             .init_resource::<FfxWave>()
             // MONKEY (p0 skyDither)
             .init_resource::<SkyDither>()
+            .init_resource::<Upscaler>() // MONKEY (perf 1115)
             .init_resource::<FfxSwitches>()
             .add_plugins((
                 ExtractComponentPlugin::<FfxGlow>::default(),
@@ -1184,6 +1227,7 @@ impl Plugin for FfxGlowPlugin {
                 ExtractResourcePlugin::<FfxHazeMix>::default(),
                 ExtractResourcePlugin::<FfxWave>::default(),
                 ExtractResourcePlugin::<SkyDither>::default(),
+                ExtractResourcePlugin::<Upscaler>::default(), // MONKEY (perf 1115)
                 ExtractResourcePlugin::<FfxSwitches>::default(),
             ))
             .add_systems(

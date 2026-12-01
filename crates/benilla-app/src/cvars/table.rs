@@ -1326,6 +1326,19 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "benilla's own — the reference has no off-screen buffer to hang a resolution dial \
          on; its nearest equivalent, `gxResolution`, drops the interface with the world",
     ),
+    // MONKEY (perf 1115): the upscaler of a render scale below 1. 0 = the combine's bilinear read
+    // (the old behaviour), 1 = AMD FSR 1 (EASU + RCAS). No effect at renderScale >= 1.
+    ours(
+        "upscaler",
+        "0",
+        "benilla's own: how a render scale below 1 is upscaled, 0 Bilinear / 1 FSR (EASU + RCAS)",
+    ),
+    // MONKEY (perf 1115): RCAS attenuation in stops (FSR 1's unit): 0 sharpest, 2 weakest.
+    ours(
+        "upscalerSharpness",
+        "0.2",
+        "benilla's own: FSR sharpening attenuation in stops, 0..2 (0 = sharpest, default 0.2)",
+    ),
     // benilla's own: `/console fpsJournal 1` appends a per-second row of position, frame cost and
     // per-pass GPU time to `benilla-config/Diagnostics/fps-journal.csv`. The knob is
     // [`crate::perf::FpsJournalSetting`].

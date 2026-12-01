@@ -43,3 +43,21 @@ where they stand. Do not remove either.
 
 Planned (not yet in the tree): breaker index from `sea/Shore.hpp`, `shaders/Wave.hlsli`.
 The lane that ports one adds its row here.
+
+## AMD FidelityFX Super Resolution 1.0 (FSR 1)
+
+- **Project: [GPUOpen-Effects/FidelityFX-FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR)** —
+  the published FSR 1.0 algorithm (`ffx_fsr1.h`): EASU, edge-adaptive spatial upsampling, and RCAS,
+  robust contrast-adaptive sharpening.
+- Copyright (c) 2021 Advanced Micro Devices, Inc. Released under the **MIT licence**.
+- Landed in `crates/benilla-world/src/shaders/ffx_glow.wgsl` (MONKEY perf 1115): a WGSL
+  re-implementation of the published algorithm for the optional `upscaler` cvar (render scale below 1),
+  not AMD's source. The header comment there carries the same notice.
+
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+> associated documentation files (the "Software"), to deal in the Software without restriction,
+> including without limitation the rights to use, copy, modify, merge, publish, distribute,
+> sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions: the above copyright notice and this
+> permission notice shall be included in all copies or substantial portions of the Software. THE
+> SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.

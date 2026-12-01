@@ -194,6 +194,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("world_unit::ViewerUnit", "wall"),
     ("world_unit::WorldUnit", "wall"),
     ("worldview::run", "record"),
+    ("ffx_glow::Upscaler", "perf 1115 upscaler seam"),
     // MONKEY (ground relief): the `groundRelief` cvars' engine resource, bridged like MoonLight.
     ("terrain_stream::GroundRelief", "TF graphics seam audit"),
     // MONKEY (model relief): the `modelRelief` cvars' engine resource, bridged like GroundRelief.
