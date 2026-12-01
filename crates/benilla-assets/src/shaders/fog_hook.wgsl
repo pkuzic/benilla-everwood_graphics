@@ -62,14 +62,14 @@ fn fog_is_modern(sel_row: vec4<f32>) -> bool {
 // n = 0, which decodes to the angle exactly, so every pre-existing path is bit-identical.
 // On (Modern only): a distance haze over the scene (aerial perspective, optical depth `k` at the
 // scene fog end) plus a Mie-like forward-scatter glow toward the sun in the haze, the fog and the
-// sky. GFX (gfxpick 1124): the glow is SCREENED onto its base (`fog_atmos_screen`), never added:
-// added, it stacked on the sky's own sun glow and blew the sky round the sun into one white blob.
-// Screened, it lifts the darker haze and sky and fades out as the base nears white, so the sun's
-// disc and halo keep their gradation.
+// far hull. GFX (gfxpick 1124): NOT on the sky dome, which has its own sun glow (s48 added a second
+// one there, s49 screened it: both blew the sky round the sun out into a white blob). The glow is
+// SCREENED onto its base (`fog_atmos_screen`), never added, so it lifts the darker haze and fades
+// out as the base nears white.
 const FOG_ATMOS_STEP: f32 = 4.0;
 const FOG_ATMOS_UNITS: f32 = 16.0;
 // Glow gain and haze share at strength 1 (tier 1); the haze share is capped.
-const FOG_ATMOS_GLOW: f32 = 0.35;
+const FOG_ATMOS_GLOW: f32 = 0.25;
 const FOG_ATMOS_HAZE: f32 = 0.32;
 const FOG_ATMOS_HAZE_MAX: f32 = 0.7;
 const FOG_ATMOS_K: f32 = 1.8;

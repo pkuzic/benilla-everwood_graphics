@@ -242,18 +242,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let w = 1.0 - smoothstep(0.0, 0.26179939, asin(clamp(dir.y, -1.0, 1.0)));
             lin = mix(lin, sky_fx::srgb_to_linear(far), w);
         }
-        // GFX (forever atmosphere): the forward-scatter glow round the sun, the same law the fogged
-        // world takes (`fog_hook::fog_atmos_glow`, 0 when off), in linear light; thinned below the
-        // horizon like the sun glow. GFX (gfxpick 1124): screened, not added, so it never passes 1.0
-        // and fades out where the sky is already near white (the sun's halo keeps its gradation).
-        let atmos_glow = fog_hook::fog_atmos_glow(dir, sky.mf_fog_d);
-        if (atmos_glow > 0.0) {
-            lin = fog_hook::fog_atmos_screen(
-                lin,
-                sky_fx::srgb_to_linear(sky.mf_fog_b.rgb)
-                    * (atmos_glow * smoothstep(-0.12, 0.02, dir.y)),
-            );
-        }
+        // GFX (gfxpick 1124): the atmosphere's forward-scatter glow is NOT drawn on the dome. The
+        // dome already has its own sun glow (below); a second one on top, added (s48) or screened
+        // (s49), blew the sky round the sun out into a white blob. The atmosphere's glow stays on
+        // the fog, the haze and the far hull (`fog_hook::fog_sample`).
         // Sun glow: a halo tinted by the sun and fog colours, faded at night and under cloud on the
         // CPU; below the horizon it thins out over the fog band.
         if (sky.fx.w > 0.0) {
@@ -306,14 +298,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let glow_w = mix(0.6, 1.0, smoothstep(-0.1, 0.05, dir.y));
     // MONKEY (rainbow): the bow, after the fog horizon like the glow.
     let bow = rainbow_light(dir, sky.bow);
-    // GFX (forever atmosphere): the Classic dome takes the same sun glow, in gamma (0 when off).
-    let atmos_classic = fog_hook::fog_atmos_glow(dir, sky.mf_fog_d)
-        * smoothstep(-0.12, 0.02, dir.y);
+    // GFX (gfxpick 1124): no atmosphere glow on the Classic dome either (see the Enhanced path).
     let sky_out = rgb * bow.a + bow.rgb + lightning_sky(dir) * glow_w;
-    if (atmos_classic > 0.0) {
-        // GFX (gfxpick 1124): screened like the Enhanced dome (never past 1.0).
-        let lifted = fog_hook::fog_atmos_screen(sky_out, sky.mf_fog_b.rgb * atmos_classic);
-        return vec4<f32>(min(lifted, vec3<f32>(1.0)), 1.0);
-    }
     return vec4<f32>(min(sky_out, vec3<f32>(1.0)), 1.0);
 }
