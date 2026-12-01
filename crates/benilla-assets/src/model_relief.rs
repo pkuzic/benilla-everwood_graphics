@@ -55,11 +55,22 @@ fn misses() -> &'static Mutex<HashSet<String>> {
     M.get_or_init(Default::default)
 }
 
+/// Repair item 52 (owner 2026-11-25): a creature texture is an atlas the relief bake creased along
+/// its fold lines (a line down the middle of NPCs, measured on 20 maps), so none gets a relief map
+/// until the re-bake with clamped edges lands. `creature/...` paths (either slash, any case).
+pub fn is_baked_npc_texture(path: &str) -> bool {
+    let p = path.trim_start_matches(['/', '\\']).replace('\\', "/");
+    p.get(..9).is_some_and(|h| h.eq_ignore_ascii_case("creature/"))
+}
+
 /// MONKEY (model relief): the relief `Image` for the texture at archive / asset path `path`
 /// (`None` without a relief dir, without a map, or with an unreadable one). Decoded and mipped
 /// here, so the loader's IO thread pays for it, not the main thread.
 pub fn model_relief_image(path: &str) -> Option<Image> {
     let dir = crate::monkey_relief_dir()?;
+    if is_baked_npc_texture(path) {
+        return None;
+    }
     let rel = model_relief_rel_path(path);
     if misses().lock_recover().contains(&rel) {
         return None;
@@ -298,6 +309,14 @@ pub fn monkey_track_model_relief(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creature_textures_get_no_relief() {
+        assert!(is_baked_npc_texture(r"Creature\Human\HumanMale.blp"));
+        assert!(is_baked_npc_texture("creature/human/x.blp"));
+        assert!(!is_baked_npc_texture(r"World\Generic\wall.blp"));
+        assert!(!is_baked_npc_texture(r"Item\creature.blp"));
+    }
 
     #[test]
     fn the_model_relief_path_is_the_lowercased_key_as_png_without_marker_or_s_folding() {
