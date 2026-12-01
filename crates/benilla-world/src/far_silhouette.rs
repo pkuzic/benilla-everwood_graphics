@@ -26,7 +26,7 @@ use crate::wdl::WdlStreamer;
 use crate::world_map::CurrentMap;
 use benilla_assets::coords::wow_to_bevy;
 use benilla_assets::LockRecover;
-use benilla_assets::{MapCatalogRes, WorldAssets};
+use benilla_assets::MapCatalogRes;
 use benilla_formats::FarWmoBox;
 
 /// A placement joins the skyline when its longest box edge is at least this many yards: a tower,
@@ -53,14 +53,31 @@ impl Plugin for FarSilhouettePlugin {
         if !enabled() {
             return;
         }
+        // Declared orders, so the pass adds no undeclared ambiguity (`game_plugins::schedule_tests`):
+        // - the release lands ahead of the stream chain, as `wdl::release_wdl_ring` does, and
+        //   ahead of the stream below;
+        // - the stream runs AFTER `WorldStage::Stream` (so after the focus publish, the teleport
+        //   snap and `terrain_stream`'s exclusive attach it reads around) and before `Present`,
+        //   and after `wdl::stream_wdl` / `release_wdl_ring`, whose `WdlStreamer` it reads;
+        // - it reads the camera's `GlobalTransform` (propagated in `PostUpdate`), never the
+        //   `Transform` every mover in `Update` writes, and the chain off `WdlStreamer`, so it
+        //   shares neither `Transform` nor `WorldAssets` with them.
         app.init_resource::<FarSilhouettes>()
-            .add_systems(Update, stream_far.run_if(crate::schedule::world_is_live))
             .add_systems(
                 Update,
-                release_far
-                    .run_if(crate::schedule::world_left)
-                    .after(crate::schedule::WorldStage::Net)
-                    .before(crate::schedule::WorldStage::Stream),
+                (
+                    release_far
+                        .run_if(crate::schedule::world_left)
+                        .after(crate::schedule::WorldStage::Net)
+                        .before(crate::schedule::WorldStage::Stream)
+                        .before(stream_far),
+                    stream_far
+                        .run_if(crate::schedule::world_is_live)
+                        .after(crate::schedule::WorldStage::Stream)
+                        .before(crate::schedule::WorldStage::Present)
+                        .after(crate::wdl::stream_wdl)
+                        .after(crate::wdl::release_wdl_ring),
+                ),
             );
     }
 }
@@ -142,15 +159,13 @@ fn stream_far(
     mut commands: Commands,
     mut state: ResMut<FarSilhouettes>,
     wdl: Option<Res<WdlStreamer>>,
-    assets: Option<Res<WorldAssets>>,
     focus: Res<crate::terrain_stream::ViewFocus>,
-    camera: Query<&Transform, With<WorldCamera>>,
+    camera: Query<&GlobalTransform, With<WorldCamera>>,
     current_map: Option<Res<CurrentMap>>,
     map_catalog: Option<Res<MapCatalogRes>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let (Some(wdl), Some(assets), Some(current_map), Some(map_catalog)) =
-        (wdl, assets, current_map, map_catalog)
+    let (Some(wdl), Some(current_map), Some(map_catalog)) = (wdl, current_map, map_catalog)
     else {
         return;
     };
@@ -203,7 +218,7 @@ fn stream_far(
         state.tiles.insert(key, Slot::Ready(entity));
     }
 
-    let center = focus.resolve(camera.single().ok().map(|c| c.translation));
+    let center = focus.resolve(camera.single().ok().map(|c| c.translation()));
     let desired = wdl.tiles_in_ring(center[0], center[1], RING_RADIUS);
 
     // Tiles left behind.
@@ -232,7 +247,7 @@ fn stream_far(
         if state.tiles.contains_key(&coords) {
             continue;
         }
-        let chain = assets.chain.clone();
+        let chain = wdl.chain();
         let dir = dir.clone();
         let task = AsyncComputeTaskPool::get().spawn(async move {
             let boxes = {

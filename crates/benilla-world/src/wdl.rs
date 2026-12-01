@@ -54,6 +54,9 @@ pub(crate) struct WdlStreamer {
     wdl: WdlFile,
     /// The `mapId` of the loaded `wdl`; a cross-map teleport reloads it.
     map_id: u32,
+    /// MONKEY (far silhouettes): the one patch chain, so the far-building pass reads ADTs
+    /// without taking `WorldAssets` (which every asset writer in `Update` also takes).
+    chain: std::sync::Arc<std::sync::Mutex<benilla_formats::Chain>>,
     material: Handle<WdlMaterial>,
     loaded: HashMap<(u32, u32), Entity>,
 }
@@ -71,6 +74,10 @@ impl WdlStreamer {
 impl WdlStreamer {
     /// The shared ring material, which the far-building silhouettes draw with (MONKEY, far
     /// silhouettes): its shader is the far band's law (depth behind the wall, flat fog colour).
+    pub(crate) fn chain(&self) -> std::sync::Arc<std::sync::Mutex<benilla_formats::Chain>> {
+        self.chain.clone()
+    }
+
     pub(crate) fn material(&self) -> Handle<WdlMaterial> {
         self.material.clone()
     }
@@ -124,12 +131,13 @@ fn setup_wdl(
     commands.insert_resource(WdlStreamer {
         wdl,
         map_id: 0,
+        chain: world_assets.chain.clone(),
         material,
         loaded: HashMap::new(),
     });
 }
 
-fn stream_wdl(
+pub(crate) fn stream_wdl(
     mut commands: Commands,
     streamer: Option<ResMut<WdlStreamer>>,
     assets: Option<ResMut<WorldAssets>>,
@@ -232,7 +240,7 @@ fn stream_wdl(
 }
 
 /// Leaving the world drops the ring; the parsed `.wdl` stays for `height_under`.
-fn release_wdl_ring(mut commands: Commands, streamer: Option<ResMut<WdlStreamer>>) {
+pub(crate) fn release_wdl_ring(mut commands: Commands, streamer: Option<ResMut<WdlStreamer>>) {
     let Some(mut streamer) = streamer else { return };
     for (_, e) in streamer.loaded.drain() {
         commands.entity(e).despawn();
