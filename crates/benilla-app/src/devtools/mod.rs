@@ -19,7 +19,11 @@ impl Plugin for DevtoolsPlugin {
             .add_systems(
                 Update,
                 (
-                    hot_reload::poll,
+                    // MONKEY (perf 1113): off unless `WOW_HOT_RELOAD=1`: with it always on, every
+                    // frame stat()ed a slice of every loaded addon file (each file twice a second,
+                    // ~100 stats a frame on a full AddOns folder) and kept every addon `.xml` in
+                    // memory, in the shipped exe too.
+                    hot_reload::poll.run_if(hot_reload::enabled),
                     profiler::toggle,
                     profiler::sample.after(profiler::toggle),
                     inspector::toggle,

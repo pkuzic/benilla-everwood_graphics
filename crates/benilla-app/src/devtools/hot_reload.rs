@@ -1,7 +1,7 @@
 //! Hot reload: an edited `.lua` file of a loaded addon, or of benilla's own layer, takes effect in
 //! the running UI, its functions swapped into the live closures (`benilla_lua::reload`), state and
 //! registrations kept; an edited handler body in one of their `.xml` files is swapped into the
-//! frames running it. Each file is checked about twice a second, a slice of them each frame; each
+//! frames running it. MONKEY (perf 1113): only with `WOW_HOT_RELOAD=1` set. Each file is checked about twice a second, a slice of them each frame; each
 //! reload is reported in the chat frame.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,6 +45,14 @@ pub(crate) struct HotReload {
     next_poll: f32,
     /// The latest reloads, newest last: the time, the line and whether it applied.
     pub(super) log: VecDeque<(f32, String, bool)>,
+}
+
+/// MONKEY (perf 1113): `WOW_HOT_RELOAD=1` turns hot reload on (read once); off, [`poll`] never runs.
+pub(super) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("WOW_HOT_RELOAD").is_ok_and(|v| !v.is_empty() && v.trim() != "0")
+    })
 }
 
 pub(super) fn poll(

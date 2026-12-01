@@ -231,11 +231,23 @@ fn report_blend_mismatches(
     }
 }
 
+/// MONKEY (perf 1113): the check runs only under `WOW_BLEND_CHECK=1` or a `WOW_LIVE_FPS` probe
+/// (which prints `blend_mismatch=`). Always on, it walked every transparent phase item of every
+/// view each frame on the render thread and extracted the material set, in the shipped exe too.
+fn enabled() -> bool {
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v.trim() != "0");
+    on("WOW_BLEND_CHECK") || std::env::var_os("WOW_LIVE_FPS").is_some()
+}
+
 pub(crate) fn plugin(app: &mut App) {
     let shared = Arc::new(AtomicU64::new(0));
     let live = BlendMismatchLive::default();
+    // The shared count stays, reading 0, for the pill and the live-FPS line.
+    app.insert_resource(BlendMismatchShared(shared.clone()));
+    if !enabled() {
+        return;
+    }
     app.init_resource::<AdditiveMaterials>()
-        .insert_resource(BlendMismatchShared(shared.clone()))
         .insert_resource(live.clone())
         .add_plugins(ExtractResourcePlugin::<AdditiveMaterials>::default())
         // After the asset event flush, like bevy's `check_entities_needing_specialization`: a
