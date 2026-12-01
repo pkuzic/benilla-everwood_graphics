@@ -493,7 +493,7 @@ impl Default for VideoConfig {
             moon_light: 0.0,
             // MONKEY (ground relief): opt-in experiment, off in every preset.
             ground_relief: 0,
-            ground_relief_depth: 0.06,
+            ground_relief_depth: 0.03,
             ground_height_blend: true,
             ground_height_blend_depth: 0.2,
             ground_anti_tile: 1,

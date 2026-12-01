@@ -701,8 +701,8 @@ pub(crate) const REGISTERED: &[Registered] = &[
     ),
     ours(
         "groundReliefDepth",
-        "0.06",
-        "benilla's own: depth of the terrain parallax relief in texture tiles, 0..0.2 (0.06 = default)",
+        "0.03",
+        "benilla's own: depth of the terrain parallax relief in texture tiles, 0..0.2 (0.03 = default)",
     ),
     // MONKEY (ground height blend): height-aware layer blending where ground relief exists.
     ours(
