@@ -443,7 +443,13 @@ pub fn plugin(app: &mut App) {
         )
         .add_systems(
             PostUpdate,
-            sync_straddle_twins.after(crate::zfill::sync_zfill_twins),
+            sync_straddle_twins
+                .after(crate::zfill::sync_zfill_twins)
+                // MONKEY (bbcrash): its spawns flush (auto sync point) before bevy lists
+                // this frame's material bindings. A twin flushed after that list yet before the
+                // visibility check drew with no specialization tick: `bevy_pbr` material.rs:1061
+                // panicked (s49: Booty Bay / Menethil docks, a camera turn over water).
+                .before(bevy::pbr::check_entities_needing_specialization::<WowModelMaterial>),
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(

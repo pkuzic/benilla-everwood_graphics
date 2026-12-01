@@ -98,7 +98,10 @@ pub(crate) struct SunPlugin;
 impl Plugin for SunPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<CelestialMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(crate::spec_backfill::SpecBackfillPlugin::<CelestialMaterial>::default())
             .add_plugins(MaterialPlugin::<StarMaterial>::default())
+            .add_plugins(crate::spec_backfill::SpecBackfillPlugin::<StarMaterial>::default())
             .init_resource::<SunGlare>()
             .add_message::<crate::world_map::MapChange>()
             .add_systems(Startup, setup_sun.after(AssetSet::Open))

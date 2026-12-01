@@ -111,7 +111,17 @@ fn trace(what: &str, part: Entity, tag: u32) {
 /// The depth-prime lane's registration.
 pub fn plugin(app: &mut App) {
     // PostUpdate, after every Update-side tag writer, so a twin arms on its episode's first frame.
-    app.add_systems(PostUpdate, sync_zfill_twins);
+    // MONKEY (bbcrash): and before bevy lists this frame's material bindings, so a
+    // spawned twin is flushed (auto sync point) and ticked before it can be drawn; see
+    // `crate::spec_backfill` for the panic a late twin caused.
+    app.add_systems(
+        PostUpdate,
+        sync_zfill_twins.before(
+            bevy::pbr::check_entities_needing_specialization::<
+                benilla_assets::materials::WowModelMaterial,
+            >,
+        ),
+    );
 }
 
 #[cfg(test)]

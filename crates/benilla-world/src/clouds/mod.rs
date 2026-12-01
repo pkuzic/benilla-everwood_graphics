@@ -53,6 +53,8 @@ pub struct CloudsPlugin;
 impl Plugin for CloudsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<layer::CloudMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(crate::spec_backfill::SpecBackfillPlugin::<layer::CloudMaterial>::default())
             .init_resource::<CloudCoverage>()
             .add_systems(Startup, layer::setup_cloud_layer.after(AssetSet::Open))
             .add_systems(

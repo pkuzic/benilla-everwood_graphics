@@ -54,6 +54,8 @@ pub(crate) struct WorldShadowPlugin;
 impl Plugin for WorldShadowPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<CutoutShadowCasterMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(benilla_world::spec_backfill::SpecBackfillPlugin::<CutoutShadowCasterMaterial>::default())
             .init_resource::<WorldLane>()
             // MONKEY (followups): refresh the static caster cache when streamed geometry arrives.
             // This used to live in the volumetric-fog plugin and so only ran with that cvar on.

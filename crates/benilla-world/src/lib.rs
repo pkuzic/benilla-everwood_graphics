@@ -159,6 +159,7 @@ pub mod skybox;
 // MONKEY (skybox): the skybox rig and material loops.
 mod skybox_anim;
 pub mod static_gx;
+pub mod spec_backfill; // MONKEY (bbcrash): late material bindings still get a specialization tick
 pub mod static_merge;
 pub mod straddle;
 pub mod sun;

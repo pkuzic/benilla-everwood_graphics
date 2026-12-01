@@ -364,6 +364,8 @@ impl Plugin for ShadowCorePlugin {
             size: DEFAULT_SHADOW_MAP_SIZE as usize,
         })
         .add_plugins(MaterialPlugin::<ShadowCasterMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(benilla_world::spec_backfill::SpecBackfillPlugin::<ShadowCasterMaterial>::default())
         .init_resource::<ShadowRigState>()
         .init_resource::<ShadowDemand>()
         .init_resource::<ShadowFrame>()

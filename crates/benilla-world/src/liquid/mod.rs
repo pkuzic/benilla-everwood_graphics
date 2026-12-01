@@ -92,6 +92,8 @@ pub(crate) struct LiquidPlugin;
 impl Plugin for LiquidPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<LiquidMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(crate::spec_backfill::SpecBackfillPlugin::<LiquidMaterial>::default())
             .init_resource::<benilla_assets::WaterQuality>()
             .init_resource::<benilla_assets::WaterDepthImage>()
             .init_resource::<benilla_assets::WaterColourImage>()

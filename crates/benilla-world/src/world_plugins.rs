@@ -18,6 +18,12 @@ impl PluginGroup for WorldPlugins {
             .add(crate::shaders::plugin)
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
+            // MONKEY (bbcrash): a mesh or material bound after bevy's PostUpdate
+            // specialization check but drawn the same frame still gets its tick (else
+            // `material.rs:1061` panics); StandardMaterial is bevy's own PbrPlugin lane.
+            .add(crate::spec_backfill::SpecBackfillPlugin::<TerrainMaterial>::default())
+            .add(crate::spec_backfill::SpecBackfillPlugin::<WowModelMaterial>::default())
+            .add(crate::spec_backfill::SpecBackfillPlugin::<StandardMaterial>::default())
             // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
             .add_group(PhysicsPlugins::default())
             // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,

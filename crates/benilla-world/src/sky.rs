@@ -148,6 +148,8 @@ pub(crate) struct SkyPlugin;
 impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<SkyMaterial>::default())
+            // MONKEY (bbcrash): late bindings still get a specialization tick.
+            .add_plugins(crate::spec_backfill::SpecBackfillPlugin::<SkyMaterial>::default())
             .add_systems(Startup, setup_sky.after(AssetSet::Open))
             .add_systems(
                 Update,
