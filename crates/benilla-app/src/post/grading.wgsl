@@ -59,6 +59,14 @@ const CINE_BLUE_SHIFT: f32 = -0.018;
 const CINE_VIGNETTE_START: f32 = 0.40;
 const CINE_VIGNETTE_END: f32 = 1.0;
 
+// MONKEY (snow grade): the share of a pixel treated as near-white, low-saturation highlight (snow,
+// frost, mist, cloud): bright (luma 0.5 -> 0.75) and unsaturated (HSV s 0.15 -> 0.38 fades it out).
+fn snow_protect(c: vec3<f32>) -> f32 {
+    let mx = max(c.r, max(c.g, c.b));
+    let sat = (mx - min(c.r, min(c.g, c.b))) / max(mx, 1e-4);
+    return smoothstep(0.5, 0.75, dot(c, LUMA)) * (1.0 - smoothstep(0.15, 0.38, sat));
+}
+
 fn tint_gain(t: vec3<f32>, amount: f32) -> vec3<f32> {
     let g = mix(vec3(1.0), t, amount);
     return g / max(dot(g, LUMA), 1e-3);
@@ -100,6 +108,11 @@ fn cinematic(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let amount = grade.cine.x;
     let indoor = grade.cine.y;
     var c = max(color, vec3(0.0));
+    // MONKEY (snow grade): near-white, low-saturation highlights (snow, frost, mist, cloud) keep
+    // their own colour: the warm highlight tint and the warm-hue saturation lift fade out over
+    // them, so daylight snow stays blue-white instead of turning to sand. Keyed on the graded
+    // input, before the S-curve.
+    let protect = snow_protect(c);
 
     // 1. Filmic S-curve on luma with a black point: crushed but not clipped blacks, rolled
     //    highlights (the smoothstep's slope at 0 and 1 is 1 - contrast, never zero).
@@ -118,7 +131,7 @@ fn cinematic(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let shadow_w = 1.0 - smoothstep(0.04, 0.40, ly);
     let high_w = smoothstep(mix(0.25, 0.12, indoor), 0.85, ly);
     let night_out = mix(1.0, CINE_NIGHT_OUT_WARM, grade.control.y);
-    let high_amount = amount * mix(night_out, 1.0, indoor);
+    let high_amount = amount * mix(night_out, 1.0, indoor) * (1.0 - protect);
     let high_t = mix(CINE_OUT_HIGH, CINE_IN_HIGH, indoor);
     let shadow_t = mix(CINE_OUT_SHADOW, CINE_IN_SHADOW, indoor);
     var gain = mix(vec3(1.0), tint_gain(shadow_t, amount), shadow_w)
@@ -127,6 +140,9 @@ fn cinematic(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let cool = clamp((c.b - max(c.r, c.g)) * 6.0, 0.0, 1.0);
     gain = mix(gain, vec3(1.0), cool * 0.85);
     c = c * gain;
+    // MONKEY (snow grade): and those protected highlights are drawn a third of the way toward a
+    // cool white of their own luma, so lit snow under a warm sun reads blue-white, not cream.
+    c = mix(c, dot(c, LUMA) * vec3(0.96, 1.0, 1.07), 0.35 * protect * min(amount, 1.0));
 
     // 3. Hue-selective saturation: warm hues (red..yellow) up, greens richer and a touch yellow,
     //    blues kept clean and nudged toward cyan.
@@ -134,7 +150,7 @@ fn cinematic(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let warm = hue_band(hsv.x, 0.075, 0.11);
     let green = hue_band(hsv.x, 0.30, 0.12);
     let blue = hue_band(hsv.x, 0.60, 0.10);
-    let k = amount * (warm * mix(CINE_WARM_SAT_OUT, CINE_WARM_SAT_IN, indoor)
+    let k = amount * (warm * mix(CINE_WARM_SAT_OUT, CINE_WARM_SAT_IN, indoor) * (1.0 - protect)
         + green * CINE_GREEN_SAT + blue * CINE_BLUE_SAT);
     hsv.y = clamp(hsv.y * (1.0 + k * (1.0 - hsv.y)), 0.0, 1.0);
     hsv.x = fract(hsv.x + amount * (green * CINE_GREEN_SHIFT + blue * CINE_BLUE_SHIFT) + 1.0);
@@ -170,6 +186,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         let prev_authored = mix(prev_day, prev_night, grade.control.y);
         let prev_graded = mix(base, prev_authored, grade.control.w);
         graded = mix(prev_graded, graded, grade.control.z);
+    }
+    // MONKEY (snow grade): the zone LUT (Elwynn's is warm) also skips near-white highlights; it,
+    // not the cine tint, was most of the sand-gold on daylight snow (blue 204 -> 141 of 255).
+    // Keyed on the ungraded scene. Only while the cine grade runs, so the WarcraftXL LUT path
+    // alone is untouched.
+    if (grade.cine.x > 0.0) {
+        graded = mix(graded, base, snow_protect(base));
     }
     // MONKEY (cine grade): after the zone LUT, on the LDR part only.
     if (grade.cine.x > 0.0) {

@@ -62,9 +62,12 @@ fn warp_one(base: vec3<f32>, g: f32, s: f32) -> vec3<f32> {
     return mix(mix(base, sky.sky1.rgb, s), sky.sky0.rgb, 0.7 * (-g) * s2);
 }
 
-// MONKEY (ambient): the aurora curtain. A ribbon folding across the sky, sampled on stacked
-// horizontal planes so it hangs as a curtain: green-cyan at its sharp lower edge, a magenta fringe
-// on top, drifting rays along it. Returns linear-ish additive light (gamma callers scale it).
+// MONKEY (ambient): the aurora curtains. Two ribbons folding across the sky, sampled on stacked
+// horizontal planes so each hangs as a curtain: green-cyan at its sharp lower edge, a magenta
+// fringe on top, drifting rays along it. The main ribbon's foot runs ~0.7 units from the eye per
+// unit of height, so it arcs across the upper sky (about 35-90 degrees, folding through the
+// zenith); a fainter one lies low on the opposite side (about 15-40 degrees). Returns additive
+// light, soft-saturated so a curtain seen edge-on stays below white.
 fn aurora_hash(n: f32) -> f32 {
     return fract(sin(n * 12.9898) * 43758.5453);
 }
@@ -84,30 +87,39 @@ fn aurora_light(dir: vec3<f32>, t: f32, seed: f32) -> vec3<f32> {
     let ca = cos(ang);
     let sa = sin(ang);
     var acc = vec3<f32>(0.0);
-    let steps = 16;
+    // MONKEY (ambient 3): 28 planes over a taller span, each jittered per pixel by up to a plane
+    // step, so the thin ribbons below stack into smooth vertical rays without banding. The first
+    // cut (16 planes, ribbons ~4x wider, 0.6 gain on Classic) read as a dim blurred green haze.
+    let steps = 28;
+    let jit = aurora_hash(dot(dir, vec3<f32>(913.1, 0.0, 371.7))) - 0.5;
     for (var i = 0; i < steps; i = i + 1) {
-        let fi = f32(i) / f32(steps - 1);
-        // The plane's height above the eye, in units of the ribbon's distance scale.
-        let h = 1.0 + fi * 1.7;
+        let fi = clamp((f32(i) + jit) / f32(steps - 1), 0.0, 1.0);
+        // The plane's height above the eye, in units of the ribbons' distance scale.
+        let h = 1.0 + fi * 2.2;
         let q = dir.xz * (h / dir.y);
         let r = vec2<f32>(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
-        // The ribbon: ~4 units out, folding slowly; the folds lean a little with height.
-        let curve = 4.2 + 1.3 * sin(r.x * 0.33 + t * 0.021 + seed * 11.0)
-            + 0.55 * sin(r.x * 0.87 - t * 0.037 + seed * 5.0) + fi * 0.25;
-        let d = r.y - curve;
-        let ribbon = exp(-d * d * 3.0);
-        // Rays drifting along the ribbon, slow pulsing.
-        let rays = 0.3 + 0.7 * aurora_noise(r.x * 2.7 + t * 0.12 + seed * 31.0)
+        // The main ribbon: near overhead, folding slowly; the folds lean a little with height.
+        let c1 = 0.7 + 0.9 * sin(r.x * 0.45 + t * 0.021 + seed * 11.0)
+            + 0.4 * sin(r.x * 1.1 - t * 0.037 + seed * 5.0) + fi * 0.2;
+        let d1 = r.y - c1;
+        let rib1 = exp(-d1 * d1 * 30.0) * (1.0 - smoothstep(6.0, 10.0, abs(r.x)));
+        // The low ribbon on the far side, thinner and dimmer.
+        let c2 = -2.6 + 0.8 * sin(r.x * 0.3 - t * 0.017 + seed * 7.0) - fi * 0.2;
+        let d2 = r.y - c2;
+        let rib2 = 0.9 * exp(-d2 * d2 * 20.0) * (1.0 - smoothstep(9.0, 14.0, abs(r.x)));
+        // Rays drifting along the ribbons, slow pulsing; squared, so they part into streaks.
+        let ray = aurora_noise(r.x * 7.0 + t * 0.12 + seed * 31.0);
+        let rays = 0.15 + 0.85 * ray * ray
             * (0.55 + 0.45 * aurora_noise(r.x * 0.6 - t * 0.045 + 7.0));
-        let ends = 1.0 - smoothstep(9.0, 15.0, abs(r.x));
         let green = mix(vec3<f32>(0.10, 1.00, 0.45), vec3<f32>(0.12, 0.80, 0.95), smoothstep(0.1, 0.55, fi));
         let col = mix(green, vec3<f32>(0.80, 0.18, 0.75), smoothstep(0.55, 1.0, fi));
         // Bright sharp base, fading up the curtain; the magenta top stays faint.
         let w = exp(-fi * 2.2) + 0.12;
-        acc += col * (ribbon * rays * ends * w);
+        acc += col * ((rib1 + rib2) * rays * w);
     }
     let horizon = smoothstep(0.03, 0.2, dir.y);
-    return acc * (2.2 / f32(steps)) * horizon;
+    let a = acc * (8.0 / f32(steps)) * horizon;
+    return a / (vec3<f32>(1.0) + 0.7 * a);
 }
 
 @fragment
@@ -207,9 +219,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Raw gamma out: the reference draws the sky as raw DBC bytes, sRGB off (`0x6d4940`).
     // MONKEY (fog): Modern eases the low band into the world's far fog colour after the Classic
     // gradient (Enhanced/High mixes it in above); Classic fog returns `col` unchanged.
-    // MONKEY (ambient): the aurora on the Classic gradient, in gamma (a softer gain).
+    // MONKEY (ambient): the aurora on the Classic gradient, in gamma.
     if (sky.aurora.x > 0.0) {
-        col = col + aurora_light(dir, sky_clock.x, sky.aurora.y) * (0.6 * sky.aurora.x);
+        col = col + aurora_light(dir, sky_clock.x, sky.aurora.y) * sky.aurora.x;
     }
     let rgb = fog_hook::fog_sky_horizon(
         col, sky.fog.rgb, dir, sky.mf_fog_b, sky.mf_fog_c, sky.mf_fog_d,

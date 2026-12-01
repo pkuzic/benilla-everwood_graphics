@@ -1124,16 +1124,19 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
         }
     }
     // MONKEY (snow cover): fresh snow on up-facing ground (wet_hook.wgsl); zero cover = untouched.
+    var snow_w_t = 0.0;
     if (wow_light.monkey.wet_a.w > 0.0) {
-        color = wet_hook::snow_albedo(color, wet_hook::snow_amount(n_shade, in.world_position.xyz,
-            wet_open, wow_light.monkey.wet_a.w));
+        snow_w_t = wet_hook::snow_amount(n_shade, in.world_position.xyz, wet_open,
+            wow_light.monkey.wet_a.w);
+        color = wet_hook::snow_albedo(color, snow_w_t);
     }
     // MONKEY (wet): rain-darkened ground + puddles (wet_hook.wgsl); a dry frame returns `color`.
     // MONKEY (ground relief): `n_shade` is `n_lit` with the relief lane off.
     let wet = wet_hook::wet_puddles(wet_hook::wet_surface(color, n_shade, in.world_position.xyz,
         wet_open, wow_light.monkey), n_shade, in.world_position.xyz, wet_open, wow_light.monkey);
     color = wet.albedo;
-    var diffuse_term = color * primary * (0.3 * shadow_lit_eff + 0.7) * character_shadow_term;
+    var diffuse_term = color * wet_hook::snow_light(primary, snow_w_t) * (0.3 * shadow_lit_eff + 0.7)
+        * character_shadow_term;
     // MONKEY (ground relief): a mild cavity darkening (B = 1 open), relief lane only.
     if (relief_on) {
         diffuse_term = diffuse_term * mix(1.0, relief.b, 0.5);

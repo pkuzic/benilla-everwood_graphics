@@ -368,7 +368,11 @@ fn build_chunk_clutter(
                     } else {
                         0.0
                     };
-                    wind.push([bend_height, phase]);
+                    // MONKEY (snow cover 2): the vertex's height above the tuft base rides UV_1.y
+                    // beside the phase, so snow can bury the tuft (`wow_model.wgsl`
+                    // `clutter_tuft`). Rigid models (stones) keep zero: never squashed.
+                    let lift = if bends { (p[2] - min_z) * inst_scale } else { 0.0 };
+                    wind.push([bend_height, pack_tuft(phase, lift)]);
                     normals.push(sp.ground_normal);
                     colors.push(tint);
                 }
@@ -436,6 +440,13 @@ fn build_chunk_clutter(
 fn tuft_phase(origin: Vec3) -> f32 {
     let h = (origin.x * 0.737 + origin.z * 1.311).sin() * 43_758.547;
     h.fract().abs() * std::f32::consts::TAU
+}
+
+/// MONKEY (snow cover 2): UV_1.y = `phase + 8 * round(lift * 64)`: the per-tuft phase (in
+/// [0, 2pi), under 8) plus the vertex's height above the tuft base in 1/64 yd steps. Unpacked by
+/// `wow_model.wgsl` `clutter_tuft`; f32 keeps both exact well past a 30 yd tuft.
+fn pack_tuft(phase: f32, lift: f32) -> f32 {
+    phase + 8.0 * (lift.max(0.0) * 64.0).round()
 }
 
 /// Squared distance from a point to an axis-aligned box, zero inside.
@@ -578,6 +589,17 @@ pub(crate) fn stream_chunk_clutter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MONKEY (snow cover 2): `wow_model.wgsl` `clutter_tuft` unpacks what `pack_tuft` writes.
+    #[test]
+    fn tuft_pack_round_trips_phase_and_lift() {
+        for (phase, lift) in [(0.0, 0.0), (6.28, 0.0), (3.1, 1.5), (6.2831, 12.34)] {
+            let packed = pack_tuft(phase, lift);
+            let steps = (packed / 8.0).floor();
+            assert!((packed - 8.0 * steps - phase).abs() < 2e-3, "phase {phase}");
+            assert!((steps / 64.0 - lift).abs() <= 0.5 / 64.0 + 1e-6, "lift {lift}");
+        }
+    }
 
     /// The fade ramp `wow_model.wgsl` evaluates, mirrored as a pin on its constants.
     fn ramp(z: f32, far: f32) -> f32 {

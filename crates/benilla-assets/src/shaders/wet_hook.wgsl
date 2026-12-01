@@ -174,7 +174,10 @@ fn wet_sheen(boost: f32, n: vec3<f32>, to_view: vec3<f32>, to_light: vec3<f32>,
 // returns 0 and the receivers skip the blend, so a snowless frame is bit-identical. `exposure` as
 // for `wet_surface` (0 on interior / unlit / window batches). Walls never take it: the facing
 // ramp starts at n.y = 0.55. A value noise breaks the edge and thins a light dusting into patches.
-const SNOW_RGB: vec3<f32> = vec3<f32>(0.85, 0.89, 0.96);
+// MONKEY (snow cover 3): blue a touch over unity, so under a warm noon sun (Elwynn's light sums
+// to ~(1, 1, 0.8)) the lit snow lands near neutral white instead of cream; the light-sum clamp
+// keeps the lit result in range.
+const SNOW_RGB: vec3<f32> = vec3<f32>(0.86, 0.92, 1.06);
 
 fn snow_amount(n: vec3<f32>, world_pos: vec3<f32>, exposure: f32, cover: f32) -> f32 {
     if (cover <= 0.0 || exposure <= 0.0) {
@@ -185,18 +188,169 @@ fn snow_amount(n: vec3<f32>, world_pos: vec3<f32>, exposure: f32, cover: f32) ->
     // The noise nudges the slope threshold, so the snow line on a slope wanders.
     let facing = smoothstep(0.55, 0.9, n.y + 0.1 * (field - 0.5));
     // Thin cover is patchy: a patch shows once the cover outgrows its share of the field.
-    let patch = smoothstep(0.0, 0.25, cover * 1.6 - (1.0 - field) * 0.6);
-    return clamp(1.15 * cover * facing * patch * (0.8 + 0.4 * field) * clamp(exposure, 0.0, 1.0),
+    let patchy = smoothstep(0.0, 0.25, cover * 1.6 - (1.0 - field) * 0.6);
+    return clamp(1.15 * cover * facing * patchy * (0.8 + 0.4 * field) * clamp(exposure, 0.0, 1.0),
         0.0, 1.0);
 }
 
-// The snowed albedo: a slightly blue white that keeps some of the texture's detail through its
-// luminance (bright texels stay brightest), blended in by `w`.
+// The snowed albedo: a flat, slightly blue white, blended in by `w`.
+// MONKEY (snow cover 3): mostly flat. Scaling the white by the texture's luminance (0.78..1.04)
+// turned snow on dark grass into a dull grey that the warm sun and grade then read as sand; now
+// only a faint +-4% of the texture's relative detail survives, so the surface does not go dead.
 fn snow_albedo(albedo: vec3<f32>, w: f32) -> vec3<f32> {
     if (w <= 0.0) {
         return albedo;
     }
     let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
-    let detail = mix(0.78, 1.04, clamp(sqrt(max(luma, 0.0)) * 1.3, 0.0, 1.0));
+    let detail = 0.96 + 0.08 * clamp(sqrt(max(luma, 0.0)) * 1.4, 0.0, 1.0);
     return mix(albedo, SNOW_RGB * detail, w);
+}
+
+// MONKEY (snow cover 4): the light on the snowed share of a surface. A warm sun (Elwynn noon is
+// about (1, .95, .55)) multiplied the white snow into cream before any grade ran, so for the snow
+// share most of the light's colour is replaced by its own luma: snow stays white, brightness and
+// shading are kept. `w` = the snow weight `snow_albedo` blended in; 0 returns `light` untouched.
+fn snow_light(light: vec3<f32>, w: f32) -> vec3<f32> {
+    if (w <= 0.0) {
+        return light;
+    }
+    // Shaded snow (light well below the sun's full sum) leans a little blue, as snow in shadow
+    // takes the sky's colour; sunlit snow stays neutral.
+    let l = dot(light, vec3<f32>(0.299, 0.587, 0.114));
+    let shade = 1.0 - smoothstep(0.35, 0.85, l);
+    let cool = mix(vec3<f32>(1.0), vec3<f32>(0.90, 0.97, 1.10), shade);
+    return mix(light, vec3<f32>(l) * cool, 0.9 * clamp(w, 0.0, 1.0));
+}
+
+// MONKEY (snow cover 2): the snow noise field `snow_amount` reads, 0..1, for the receivers below.
+fn snow_field(xz: vec2<f32>) -> f32 {
+    return 0.6 * wet_noise(xz * 0.23) + 0.4 * wet_noise(xz * 1.1 + 41.0);
+}
+
+// MONKEY (snow cover 2): ground clutter under snow. Its normal is the ground's, so it whitens as a
+// whole, unevenly by the snow field; `snow_clutter_scale` buries the tuft (its height above the
+// base shrinks to 25% at cover 0.85) and `snow_clutter_thin` is the share of tufts (by their
+// stable per-tuft hash) that disappear, 60% at full cover. All exactly identity at cover 0.
+const SNOW_CLUTTER_BURY: f32 = 0.25;   // height kept at cover >= SNOW_CLUTTER_BURY_AT
+const SNOW_CLUTTER_BURY_AT: f32 = 0.85;
+const SNOW_CLUTTER_THIN: f32 = 0.6;    // share of tufts gone at full cover
+const SNOW_CLUTTER_ERODE: f32 = 0.08;  // hash band over which a going tuft erodes away
+
+fn snow_clutter_amount(world_pos: vec3<f32>, cover: f32) -> f32 {
+    if (cover <= 0.0) {
+        return 0.0;
+    }
+    let field = snow_field(world_pos.xz);
+    return clamp(1.1 * cover * (0.7 + 0.6 * field), 0.0, 0.95);
+}
+
+fn snow_clutter_scale(cover: f32) -> f32 {
+    return mix(1.0, SNOW_CLUTTER_BURY, smoothstep(0.0, SNOW_CLUTTER_BURY_AT, cover));
+}
+
+// 0 keeps the tuft, 1 removes it; in between its cutout erodes (the caller scales alpha by 1 − e).
+fn snow_clutter_erode(tuft_phase: f32, cover: f32) -> f32 {
+    if (cover <= 0.0) {
+        return 0.0;
+    }
+    let gone = SNOW_CLUTTER_THIN * smoothstep(0.05, 1.0, cover);
+    let h = fract(sin(tuft_phase * 91.7 + 3.1) * 43758.5453);
+    return clamp((gone - h) / SNOW_CLUTTER_ERODE, 0.0, 1.0);
+}
+
+// MONKEY (snow cover 2): tree and bush leaf cards face every way, so facing alone leaves a crown
+// green. Weight = cover × (0.55·up-facing + 0.45·height in the plant), patchy by the snow field,
+// plus a light frost (`snow_frost`). `height` is the fragment's height above the placement origin
+// in yards (no model bounds reach the shader); the crown of a tree reaches the full term, a bush
+// top about a third.
+fn snow_height_term(height: f32) -> f32 {
+    return smoothstep(0.2, 3.0, height);
+}
+
+// The light frost, ~20% × cover, patchy; trunks and other non-leaf doodad faces take this alone
+// where the facing law gives them nothing.
+fn snow_frost(world_pos: vec3<f32>, cover: f32) -> f32 {
+    if (cover <= 0.0) {
+        return 0.0;
+    }
+    let field = snow_field(world_pos.xz + vec2<f32>(0.37, -0.61) * world_pos.y);
+    return 0.2 * cover * (0.4 + 1.2 * field);
+}
+
+fn snow_foliage_amount(n: vec3<f32>, world_pos: vec3<f32>, height: f32, cover: f32) -> f32 {
+    if (cover <= 0.0) {
+        return 0.0;
+    }
+    // A 3D-ish field (y shears the xz lookup), so a crown's patches differ up its height.
+    let field = snow_field((world_pos.xz + vec2<f32>(0.37, -0.61) * world_pos.y) * 1.6);
+    // MONKEY (snow cover 3): stronger, so a crown reads snowed at a glance: leaf cards face
+    // every way and their normals are often baked as a sphere round the trunk, so the up term
+    // alone left the lower crown green.
+    let up = smoothstep(-0.35, 0.6, n.y);
+    let w = cover * (0.45 * up + 0.55 * snow_height_term(height));
+    return clamp(1.35 * w * (0.55 + 0.9 * field) + snow_frost(world_pos, cover), 0.0, 0.95);
+}
+
+// MONKEY (snow body): a per-unit snow load on the body's six sides (the rig slot of
+// `benilla_world::instance_snow`; nothing feeds it in this build, so it stays zero). `n` is the MESH-LOCAL normal in Bevy axes (M2 +X forward -> -Z, +Y left ->
+// -X, +Z up -> +Y); `row` packs front, back, left, right (x, bytes 0-3) and top, bottom (y, bytes
+// 0-1) as 0..255. The six half-axis shares are raised to the 4th power and normalised, so a side
+// takes its own snow and little of its neighbours' (a chest tilted 30 degrees up takes ~10% of the
+// top load). Steep undersides (body-frame n.y below about -0.4) shed every side's snow but the
+// bottom's (soles), so an arm's underside stays clean under a front load.
+fn snow_body_load(n_in: vec3<f32>, row: vec2<u32>) -> f32 {
+    let n = n_in * inverseSqrt(max(dot(n_in, n_in), 1e-8));
+    let pos = max(n, vec3<f32>(0.0));
+    let neg = max(-n, vec3<f32>(0.0));
+    let p2 = pos * pos;
+    let q2 = neg * neg;
+    let p4 = p2 * p2;
+    let q4 = q2 * q2;
+    let front = f32(row.x & 0xffu);
+    let back = f32((row.x >> 8u) & 0xffu);
+    let left = f32((row.x >> 16u) & 0xffu);
+    let right = f32(row.x >> 24u);
+    let top = f32(row.y & 0xffu);
+    let bottom = f32((row.y >> 8u) & 0xffu);
+    // Bevy x: +right / -left; y: +top / -bottom; z: +back / -front.
+    let under = smoothstep(-0.75, -0.35, n.y);
+    let load = (p4.x * right + q4.x * left + p4.y * top + p4.z * back + q4.z * front) * under
+        + q4.y * bottom;
+    let sum = p4.x + q4.x + p4.y + q4.y + p4.z + q4.z;
+    return clamp(load / (255.0 * max(sum, 1e-6)), 0.0, 1.0);
+}
+
+// MONKEY (snow body): the snow weight on a body from its blended load `load` (0..1) at the
+// mesh-local position `p` (yards). Caked clumps, never a recolour: a coarse clump field (two
+// skewed planar projections averaged, so no surface streaks along one axis) plus a fine grain;
+// the load lowers the threshold the field must clear, from a few specks to about 85% coverage at
+// a full load, and a clump is thicker in its middle than at its rim.
+fn snow_body_amount(p: vec3<f32>, load: f32) -> f32 {
+    if (load <= 0.0) {
+        return 0.0;
+    }
+    let qa = vec2<f32>(p.x + 0.37 * p.y, p.z - 0.61 * p.y);
+    let qb = vec2<f32>(p.y + 0.52 * p.z, p.x - 0.71 * p.z);
+    let coarse = 0.5 * (snow_field(qa * 10.0) + snow_field(qb * 10.0 + 17.0));
+    let fine = wet_noise(qa * 45.0 + 3.0) * 0.5 + wet_noise(qb * 45.0 - 7.0) * 0.5;
+    // The averaged field is narrow (about 0.43..0.61 for the 15th..85th percentile); stretch it to
+    // roughly 0..1 so the threshold reads as a coverage share: load 0.1 ~15%, 0.5 ~50%, 1.0 ~85%.
+    let field = clamp(0.5 + (0.72 * coarse + 0.28 * fine - 0.52) * 3.3, 0.0, 1.0);
+    let thr = 0.98 - 0.77 * pow(clamp(load, 0.0, 1.0), 0.7);
+    let cov = smoothstep(thr - 0.08, thr + 0.08, field);
+    let body = 0.7 + 0.3 * smoothstep(thr, thr + 0.3, field);
+    return clamp(cov * body * min(1.0, load * 3.0), 0.0, 0.95);
+}
+
+// MONKEY (snow body): the snowed albedo on a body. Like `snow_albedo`, but 15% of the texel's
+// luma detail shows through (folds and plates still read under the snow) and the snow share is
+// brightened a step, as lit body snow otherwise lands grey on skin and dark armour.
+const SNOW_BODY_BRIGHT: f32 = 1.18;
+fn snow_body_albedo(albedo: vec3<f32>, w: f32) -> vec3<f32> {
+    if (w <= 0.0) {
+        return albedo;
+    }
+    let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
+    let detail = mix(1.0, clamp(sqrt(max(luma, 0.0)) * 1.6, 0.35, 1.25), 0.15);
+    return mix(albedo, SNOW_RGB * (SNOW_BODY_BRIGHT * detail), w);
 }

@@ -1918,6 +1918,9 @@ struct GxVsOut {
     // (`monkey_vertex_sky`), which the fragment re-lights from where a lane is active. 24
     // interstage components for this struct, against a 60-component limit.
     @location(7) sky_e: vec3<f32>,
+    // MONKEY (snow cover 2): height above the placement anchor in yards (the leaf snow law's
+    // height term); 25 interstage components.
+    @location(8) snow_h: f32,
 }
 
 @vertex
@@ -1935,6 +1938,7 @@ fn vertex(v: GxVertex) -> GxVsOut {
         out.color = vec4<f32>(1.0);
         out.ext_sel = EXT_SEL_NONE;
         out.sky_e = vec3<f32>(0.0);
+        out.snow_h = 0.0;
         return out;
     }
     // Camera-relative for f32 precision: the recentred vertex plus (cell origin - camera).
@@ -1948,6 +1952,7 @@ fn vertex(v: GxVertex) -> GxVsOut {
         p_cam += offset;
     }
     out.world_position = vec4<f32>(world, 1.0);
+    out.snow_h = world.y - v.anchor.y;
     let view_rot = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -2156,11 +2161,23 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     // blended into the texel before any light (wet_hook.wgsl). Never an interior group, a doodad
     // in an interior group (the record's interior-fog bit), an unlit or a WINDOW batch; zero
     // cover skips it, so a snowless frame is bit-identical.
+    var snow_w_g = 0.0;
     if (wow_light.monkey.wet_a.w > 0.0
         && (in.word & (WORD_INTERIOR | WORD_UNLIT | WORD_WINDOW)) == 0u
         && (recs[in.word & 0xffffu].w & 16384u) == 0u) {
-        let snow_w = wet_hook::snow_amount(wow_normalize(in.world_normal), in.world_position.xyz,
-            1.0, wow_light.monkey.wet_a.w);
+        // MONKEY (snow cover 2): a classified leaf batch takes the foliage law (facing + height in
+        // the plant + frost); every other exterior M2 doodad face (bark, logs, props) at least
+        // the light frost; WMO surfaces the facing law alone.
+        let snow_cover = wow_light.monkey.wet_a.w;
+        let snow_n = wow_normalize(in.world_normal);
+        var snow_w = wet_hook::snow_amount(snow_n, in.world_position.xyz, 1.0, snow_cover);
+        if ((in.word & WORD_FOLIAGE_WIND) != 0u) {
+            snow_w = max(snow_w, wet_hook::snow_foliage_amount(snow_n, in.world_position.xyz,
+                in.snow_h, snow_cover));
+        } else if ((in.word & WORD_WMO) == 0u) {
+            snow_w = max(snow_w, wet_hook::snow_frost(in.world_position.xyz, snow_cover));
+        }
+        snow_w_g = snow_w;
         base = vec4<f32>(wet_hook::snow_albedo(base.rgb, snow_w), base.a);
     }
     let has_vc = (in.word & WORD_HAS_VC) != 0u;
@@ -2168,7 +2185,7 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     let folded = select(base.rgb, base.rgb * vc.rgb, has_vc);
     // The stage-0 modulate: the texel times the lit colour `vertex_light` clamped per vertex,
     // whose vertex colour is inside its clamp.
-    var rgb = base.rgb * in.primary;
+    var rgb = base.rgb * wet_hook::snow_light(in.primary, snow_w_g);
     if ((in.word & WORD_WMO) != 0u && (in.word & WORD_INTERIOR) != 0u) {
         if ((in.word & WORD_CLASS_TRANS) != 0u) {
             // TRANS: the lit pass by MOCV.a (blend 9) under the unlit `tex × MOCV` by 1 − MOCV.a
@@ -2298,7 +2315,7 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         lane_on = true;
     }
     if (lane_on) {
-        rgb = base.rgb * lane_primary;
+        rgb = base.rgb * wet_hook::snow_light(lane_primary, snow_w_g);
         if ((in.word & WORD_WMO) != 0u && (in.word & WORD_INTERIOR) != 0u) {
             if ((in.word & WORD_CLASS_TRANS) != 0u) {
                 rgb = base.rgb * mix(vc.rgb, lane_primary, vc.a);

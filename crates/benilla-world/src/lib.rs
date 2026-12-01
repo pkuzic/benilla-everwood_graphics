@@ -122,6 +122,7 @@ pub mod final_pass;
 pub mod frame_pace;
 pub mod ground_fx;
 pub mod instance_surface; // MONKEY: independent per-rig wet-surface renderer seam.
+pub mod instance_snow; // MONKEY (snow body): per-rig server snow load, six body sides.
 pub mod instance_tint;
 pub mod interact;
 pub mod interior;

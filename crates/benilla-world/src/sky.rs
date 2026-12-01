@@ -319,6 +319,9 @@ fn update_sky_colors(
     ambient: Option<Res<crate::ambient::AmbientState>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<Sky>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
+    // MONKEY (ambient): `WOW_AMBIENT_DUMP`'s 1 s timer.
+    time: Res<Time>,
+    mut dump_acc: Local<f32>,
 ) {
     let Ok(handle) = dome.single() else {
         return;
@@ -397,6 +400,30 @@ fn update_sky_colors(
             m.extension.aurora = aurora;
         },
     );
+    // MONKEY (ambient): what the dome actually holds after the gated write.
+    if crate::ambient::dump_enabled()
+        && crate::ambient::dump_tick(&mut dump_acc, time.delta_secs())
+    {
+        let uploaded = materials.get(&handle.0).map(|m| (m.extension.aurora, m.extension.fx));
+        match ambient.as_deref() {
+            Some(a) => info!(
+                "ambient: zone {:?} indoors {} | fog {:.2} ash {:.2} dust {:.2} leaves {:.2} ({:?}) aurora {:.2} seed {:.3} gain {:.2} | sky uploaded aurora {:?} fx {:?} (fx.x 0 = Classic, the aurora on the gamma path)",
+                a.zone,
+                a.indoors,
+                a.fog,
+                a.ash,
+                a.dust,
+                a.leaves,
+                a.leaf_palette,
+                a.aurora,
+                a.aurora_seed,
+                a.density_gain,
+                uploaded.map(|u| u.0),
+                uploaded.map(|u| u.1),
+            ),
+            None => info!("ambient: no AmbientState; sky uploaded {:?}", uploaded),
+        }
+    }
 }
 
 /// MONKEY (sky): the dome's Enhanced/High uniforms, `(fx, sun, glow)`; zeros at Classic.

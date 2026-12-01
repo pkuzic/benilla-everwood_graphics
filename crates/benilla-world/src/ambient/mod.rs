@@ -7,7 +7,8 @@
 //! Switches (read once): `WOW_AMBIENT=0` turns every effect off; `WOW_AMBIENT_FOG=0`,
 //! `WOW_AMBIENT_ASH=0` (ash, embers and dust), `WOW_AMBIENT_LEAVES=0` and `WOW_AMBIENT_AURORA=0`
 //! turn one off; `WOW_AMBIENT_FORCE=fog|ash|dust|leaves|aurora` (comma-separated) forces one on at
-//! full strength whatever the zone, clock or weather, for screenshots. The particle counts scale
+//! full strength whatever the zone, clock or weather, for screenshots; `WOW_AMBIENT_DUMP=1` logs
+//! the state once a second ([`dump_enabled`]). The particle counts scale
 //! with the `weatherDensity` CVar through [`WeatherState::density_gain`], like the precipitation.
 //!
 //! The particles ride the shared effect stream ([`particles`]); the aurora is drawn by the sky
@@ -108,6 +109,26 @@ impl AmbientSwitches {
             force_leaves: all && forced("leaves"),
             force_aurora: all && forced("aurora"),
         }
+    }
+}
+
+/// `WOW_AMBIENT_DUMP=1`: once a second the sky logs the ambient state and the aurora value it
+/// uploaded (`crate::sky`), and the particles their live counts. Read once.
+pub(crate) fn dump_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("WOW_AMBIENT_DUMP").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    })
+}
+
+/// True on the frame a 1 s dump interval elapses; `acc` is the caller's timer.
+pub(crate) fn dump_tick(acc: &mut f32, dt: f32) -> bool {
+    *acc += dt;
+    if *acc >= 1.0 {
+        *acc = 0.0;
+        true
+    } else {
+        false
     }
 }
 

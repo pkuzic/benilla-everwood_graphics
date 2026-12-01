@@ -49,13 +49,15 @@ const PERIOD_JITTER: f32 = 0.5;
 const PERIOD_RUN: f32 = 1.9;
 const RUN_SPEED: f32 = 3.5;
 /// A puff's life, seconds.
-const LIFE: f32 = 1.2;
+/// MONKEY (breath 2): longer, larger and denser than the first cut (1.2 s, 0.14-0.6 yd, 0.42),
+/// which read as nothing at a normal camera distance.
+const LIFE: f32 = 1.7;
 /// Disc diameter at birth and at death (yd).
-const SIZE_BIRTH: f32 = 0.14;
-const SIZE_DEATH: f32 = 0.6;
+const SIZE_BIRTH: f32 = 0.22;
+const SIZE_DEATH: f32 = 0.95;
 /// Peak opacity, reached at [`FADE_IN`] s.
-const PEAK_ALPHA: f32 = 0.42;
-const FADE_IN: f32 = 0.15;
+const PEAK_ALPHA: f32 = 0.62;
+const FADE_IN: f32 = 0.12;
 /// Exhale speed out of the mouth (yd/s), its damping per second, and the small rise.
 const EXHALE_SPEED: f32 = 0.7;
 const EXHALE_DAMP: f32 = 2.2;
@@ -99,6 +101,15 @@ struct BreathPuff {
     vel: Vec3,
     drift: Vec3,
     step: usize,
+}
+
+/// MONKEY (breath 2): `WOW_BREATH_DUMP=1` logs the lane once a second (units picked, live puffs,
+/// the nearest unit's mouth point against its feet). Read once.
+fn dump_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("WOW_BREATH_DUMP").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    })
 }
 
 /// `(enabled, forced)`, read once.
@@ -188,7 +199,7 @@ fn puff_alpha(t: f32) -> f32 {
         t / FADE_IN
     } else {
         let k = ((t - FADE_IN) / (LIFE - FADE_IN)).clamp(0.0, 1.0);
-        (1.0 - k) * (1.0 - k)
+        (1.0 - k).powf(1.4)
     }
 }
 
@@ -222,6 +233,8 @@ fn emit_breath_puffs(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut picked: Local<Vec<(f32, Entity)>>,
+    // `WOW_BREATH_DUMP`: the live puffs and the 1 s timer (one tuple: Bevy's 16-param cap).
+    (live_puffs, mut dump_acc): (Query<(), With<BreathPuff>>, Local<f32>),
 ) {
     owned.0.clear();
     let (on, force) = env_knobs();
@@ -264,6 +277,23 @@ fn emit_breath_puffs(
     }
     picked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     picked.truncate(MAX_UNITS);
+    if dump_enabled() {
+        *dump_acc += dt;
+        if *dump_acc >= 1.0 {
+            *dump_acc = 0.0;
+            let nearest = picked.first().and_then(|&(_, e)| units.get(e).ok()).map(|u| {
+                let feet = u.1.translation();
+                (u.0, feet, attach.point(u.0, MOUTH_ATTACH, feet))
+            });
+            info!(
+                "breath: force {force} snowing {snowing} picked {} live puffs {} assets {} | nearest (entity, feet, mouth) {:?}",
+                picked.len(),
+                live_puffs.iter().count(),
+                assets.is_some(),
+                nearest,
+            );
+        }
+    }
     if picked.is_empty() {
         clocks.0.clear();
         return;
@@ -309,9 +339,17 @@ fn emit_breath_puffs(
         clock.next_at = now + (base + jitter * if running { 0.5 } else { 1.0 }).max(1.0);
 
         let (_, rot, _) = tf.to_scale_rotation_translation();
-        // Model forward: WoW +X is Bevy −Z.
-        let fwd = (rot * Vec3::NEG_Z).with_y(0.0).normalize_or_zero();
         let mouth = attach.point(entity, MOUTH_ATTACH, pos);
+        // MONKEY (breath 2): the exhale direction is where the mouth sits ahead of the feet (the
+        // posed mouth is always forward of the spine), so it follows the model's real facing;
+        // `rot * −Z` sent the puffs out sideways, past the cheek. The transform's axis is only
+        // the fallback when the mouth is unresolved (the raised-feet stand-in has no offset).
+        let ahead = (mouth - pos).with_y(0.0);
+        let fwd = if ahead.length_squared() > 0.03 * 0.03 {
+            ahead.normalize()
+        } else {
+            (rot * Vec3::NEG_Z).with_y(0.0).normalize_or_zero()
+        };
         commands.spawn((
             Mesh3d(assets.mesh.clone()),
             MeshMaterial3d(assets.mats[0].clone()),
@@ -340,6 +378,9 @@ fn update_breath_puffs(
         &mut BreathPuff,
         &mut MeshMaterial3d<StandardMaterial>,
     )>,
+    lighting: Option<Res<benilla_world::lighting::WowLighting>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut last_light: Local<f32>,
 ) {
     if puffs.is_empty() {
         return;
@@ -347,6 +388,23 @@ fn update_breath_puffs(
     let Some(assets) = assets else {
         return;
     };
+    // MONKEY (breath 2): the puffs are unlit, so they take the scene's matte brightness (ambient +
+    // sun on an up face, floored) in their colour: a white puff glowed at night.
+    if let Some(l) = lighting.as_deref() {
+        let to_sun = -l.sun_dir.normalize_or(Vec3::NEG_Y);
+        let lit = (Vec3::from(l.ambient) + Vec3::from(l.diffuse) * to_sun.y.max(0.0))
+            .max_element()
+            .clamp(0.3, 1.0);
+        if (lit - *last_light).abs() > 0.02 {
+            *last_light = lit;
+            for (i, h) in assets.mats.iter().enumerate() {
+                if let Some(m) = materials.get_mut(h) {
+                    let a = PEAK_ALPHA * (i + 1) as f32 / FADE_STEPS as f32;
+                    m.base_color = Color::srgba(0.93 * lit, 0.95 * lit, lit, a);
+                }
+            }
+        }
+    }
     let now = time.elapsed_secs();
     let dt = time.delta_secs();
     let facing = camera.single().map(|c| c.rotation).ok();

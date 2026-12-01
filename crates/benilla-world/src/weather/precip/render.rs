@@ -169,11 +169,15 @@ pub(super) fn push_near_flakes(
             out.push(EffectVertex {
                 pos: pos.to_array(),
                 uv,
-                color: [1.0, 1.0, 1.0, alpha],
+                // Over-bright: the snow material is lit, and near flakes read grey at dusk otherwise.
+                color: [NEAR_GAIN, NEAR_GAIN, NEAR_GAIN * 1.04, alpha],
             });
         }
     }
 }
+
+/// MONKEY (blizzard): near flakes are lit like the far ones; this lifts them so they read white.
+const NEAR_GAIN: f32 = 1.7;
 
 /// MONKEY (blizzard): near-flake pixels (era pixels, like the far law) at the eye and the reach.
 const NEAR_PX_EYE: f32 = 30.0;

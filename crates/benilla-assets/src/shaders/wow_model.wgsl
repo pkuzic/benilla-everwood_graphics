@@ -181,6 +181,10 @@ struct WowLight {
     water_clip: array<vec2<f32>, 2048>,
     // MONKEY: whole wetness, lower wetness, Bevy waterline Y, feather Y; zero is inert.
     rig_surface: array<vec4<f32>, 2048>,
+    // MONKEY (snow body): per rig slot, the server's snow load on the six body-local sides
+    // (`instance_snow.rs`): x = front | back << 8 | left << 16 | right << 24, y = top | bottom << 8,
+    // each 0..255; zero is inert.
+    rig_snow: array<vec2<u32>, 2048>,
     palettes: array<vec4<f32>>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(90) var<storage, read> wow_light: WowLight;
@@ -419,6 +423,13 @@ struct WowVsOut {
     // (`monkey_vertex_sky`), which the fragment re-lights from where a lane is active. 29
     // interstage components for this struct with every def on, against a 60-component limit.
     @location(12) sky_e: vec3<f32>,
+    // MONKEY (snow cover 2): the vertex's height above its instance origin in yards (the leaf
+    // snow law's height term); 30 interstage components.
+    @location(13) snow_h: f32,
+    // MONKEY (snow body): xyz = the vertex's MESH-LOCAL position (the patch noise rides the body),
+    // w = the snow load its body-local normal blends from the rig slot's six sides (0 = none);
+    // 34 interstage components.
+    @location(14) snow_body: vec4<f32>,
 }
 
 // The generated environment coordinate of `Model2.bls` (its programs for a stage whose coordinate
@@ -1464,9 +1475,18 @@ fn vertex_light(
 
 // Bevy 0.18's `mesh.wgsl` vertex stage plus our skinning and point lights. A `MaterialExtension`
 // replaces the whole stage, so this must track Bevy's on upgrades.
+// MONKEY (snow cover 2): unpack a clutter UV_B.y into (per-tuft phase in [0, 2pi), height above
+// the tuft base in yards); clutter.rs `pack_tuft` is the writer.
+fn clutter_tuft(packed: f32) -> vec2<f32> {
+    let steps = floor(packed / 8.0);
+    return vec2<f32>(packed - 8.0 * steps, steps / 64.0);
+}
+
 @vertex
 fn vertex(vertex: WowVertex) -> WowVsOut {
     var out: WowVsOut;
+    out.snow_h = 0.0;
+    out.snow_body = vec4<f32>(0.0);
 
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
     // Precision: `frame_from_local` holds the orientation and a small translation, `frame_origin`
@@ -1503,11 +1523,17 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
         + (frame_origin - view.world_position);
     // MONKEY (wind): clutter UV_B is `(height-from-base, per-tuft phase)` authored by clutter.rs;
     // UV_0 and vertex colour alpha retain their texture/cutout meanings.
+    // MONKEY (snow cover 2): UV_B.y packs `phase + 8 * round(height above the tuft base * 64)`
+    // (clutter.rs `pack_tuft`); snow buries the tuft by scaling that height before the wind bends it.
 #ifdef VERTEX_UVS_B
     if (m.clutter_fade.w > 0.5) {
+        let tuft = clutter_tuft(vertex.uv_b.y);
+        if (wow_light.monkey.wet_a.w > 0.0) {
+            p_cam.y -= (1.0 - wet_hook::snow_clutter_scale(wow_light.monkey.wet_a.w)) * tuft.y;
+        }
         let world = p_cam + view.world_position;
         p_cam += wind_hook::grass_offset(
-            world, vertex.uv_b.x, vertex.uv_b.y, view.world_position, wow_light.monkey
+            world, vertex.uv_b.x, tuft.x, view.world_position, wow_light.monkey
         );
     }
 #endif
@@ -1522,6 +1548,7 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
         );
     }
     out.world_position = vec4<f32>(p_cam + view.world_position, 1.0);
+    out.snow_h = out.world_position.y - frame_origin.y;
     let view_rot = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
@@ -1636,6 +1663,23 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
 #endif
     out.primary = vertex_light(out.world_normal, point_lit, vcol, probe_slot, raw_tag);
     out.sky_e = monkey_vertex_sky;
+    // MONKEY (snow body): M2 entities only (no WMO, no clutter, no merged blob), by the rig slot
+    // every part of a character shares. The normal is the MESH-LOCAL one, before skinning and the
+    // world transform: a body lying on its back keeps its snow on its front, as the server says.
+#ifdef VERTEX_NORMALS
+#ifdef VERTEX_POSITIONS
+#ifndef WOW_MERGED_SLOT
+    let snow_slot = (raw_tag >> 19u) & 0x7ffu;
+    if (snow_slot != 0u && m.model_flags.x <= 0.5 && m.clutter_fade.w <= 0.5) {
+        let snow_row = wow_light.rig_snow[snow_slot];
+        if ((snow_row.x | snow_row.y) != 0u) {
+            out.snow_body = vec4<f32>(vertex.position,
+                wet_hook::snow_body_load(vertex.normal, snow_row));
+        }
+    }
+#endif
+#endif
+#endif
     return out;
 }
 
@@ -1883,21 +1927,73 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             faded_alpha = stage_alpha(stage1_preset, faded_alpha, tex1.a);
         }
     }
+    // MONKEY (snow cover 2): the buried share of the clutter tufts erodes away under snow, chosen
+    // by the stable per-tuft phase (UV_B.y); the rest whitens below. A no-op at zero cover.
+#ifdef VERTEX_UVS_B
+    if (m.clutter_fade.w > 0.5 && wow_light.monkey.wet_a.w > 0.0) {
+        let erode = wet_hook::snow_clutter_erode(clutter_tuft(in.uv_b.y).x,
+            wow_light.monkey.wet_a.w);
+        if (erode >= 1.0 || base_color.a * (1.0 - erode) < 0.5) {
+            discard;
+        }
+    }
+#endif
     let base_tex = alpha_discard(pbr_input.material, base_color);
     // MONKEY (snow cover): fresh snow on the up-facing tops of exterior doodads and WMO batches
     // drawn on this path, blended into the texel before any light (wet_hook.wgsl). Never an entity
     // or the glue rig (`sun_scale.x` >= 0.85), an interior batch or prop, an unlit / emissive,
     // Mod / Mod2x or translucent (Bevy alpha mode > mask) batch, or the glue booth; zero cover
     // skips it, so a snowless frame is bit-identical.
+    // MONKEY (snow cover 2): ground clutter (its own `sun_scale.x` 1.0) whitens as a whole by the
+    // snow field; a classified leaf batch (`clutter_fade.z` bit 15) takes the foliage law; every
+    // other exterior M2 doodad face takes at least the light frost (bark, trunks, props). A fade
+    // twin of an alpha-TESTED source (bit 10) blends only to fade, so it is admitted like its
+    // retained source.
     var base = base_tex;
-    if (wow_light.monkey.wet_a.w > 0.0
+    let snow_cover = wow_light.monkey.wet_a.w;
+    let snow_markers = u32(m.clutter_fade.z);
+    var snow_w_m = 0.0;
+    if (snow_cover > 0.0 && m.clutter_fade.w > 0.5) {
+        snow_w_m = wet_hook::snow_clutter_amount(in.world_position.xyz, snow_cover);
+        base = vec4<f32>(wet_hook::snow_albedo(base_tex.rgb, snow_w_m), base_tex.a);
+    } else if (snow_cover > 0.0
         && (m.model_flags.x > 0.5 || m.sun_scale.x < 0.85)
         && m.model_flags.z <= 0.5 && m.model_flags.w <= 0.5 && !interior_fogged
-        && (u32(m.clutter_fade.z) & (4u | 128u | 256u)) == 0u
-        && (pbr_input.material.flags >> 29u) <= 1u) {
-        let snow_w = wet_hook::snow_amount(wow_normalize(in.world_normal), in.world_position.xyz,
-            1.0, wow_light.monkey.wet_a.w);
+        && (snow_markers & (4u | 128u | 256u)) == 0u
+        && ((pbr_input.material.flags >> 29u) <= 1u || (snow_markers & 1024u) != 0u)) {
+        let snow_n = wow_normalize(in.world_normal);
+        var snow_w = wet_hook::snow_amount(snow_n, in.world_position.xyz, 1.0, snow_cover);
+        if (m.model_flags.x <= 0.5) {
+            // MONKEY (snow cover 3): an ANIMATED tree (Elwynn's big canopies, Teldrassil's) never
+            // reaches the static classifier (`static_gx::foliage_wind_batch` runs on the retained
+            // path only), so it carries no foliage marker and its crown kept only the frost. On
+            // this path every alpha-TESTED exterior doodad batch (Bevy mask, or the fade twin of
+            // one) takes the foliage law too: in practice leaf and needle cards; a fence or sign
+            // card stays low in its model, where the law's height term gives little.
+            let cutout_doodad = (pbr_input.material.flags >> 29u) == 1u
+                || (snow_markers & 1024u) != 0u;
+            if ((snow_markers & 32768u) != 0u || cutout_doodad) {
+                snow_w = max(snow_w, wet_hook::snow_foliage_amount(snow_n, in.world_position.xyz,
+                    in.snow_h, snow_cover));
+            } else {
+                snow_w = max(snow_w, wet_hook::snow_frost(in.world_position.xyz, snow_cover));
+            }
+        }
+        snow_w_m = snow_w;
         base = vec4<f32>(wet_hook::snow_albedo(base_tex.rgb, snow_w), base_tex.a);
+    }
+    // MONKEY (snow body): the unit's snow load (`snow_body.w`, set in the vertex stage
+    // for an M2 entity with a snowy rig slot only), patchy by a body-local noise; never the glue
+    // booth, an unlit / emissive, additive, Mod / Mod2x or translucent batch (the feather twin of
+    // an opaque one is admitted, as for the wet body). Zero load skips it: bit-identical.
+    if (in.snow_body.w > 0.0 && m.sun_scale.x < 1.5 && m.model_flags.w <= 0.5
+        && (snow_markers & (4u | 128u | 256u)) == 0u
+        && ((pbr_input.material.flags >> 29u) <= 1u || m.model_flags.y > 0.5)) {
+        let body_w = wet_hook::snow_body_amount(in.snow_body.xyz, in.snow_body.w);
+        if (body_w > snow_w_m) {
+            snow_w_m = body_w;
+            base = vec4<f32>(wet_hook::snow_body_albedo(base_tex.rgb, body_w), base_tex.a);
+        }
     }
 
     // --- Lighting --------------------------------------------------------------------------------
@@ -1915,7 +2011,7 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     // An unlit batch replaces the lit path: fullbright, with only the highlight added (below).
     let is_emissive = m.model_flags.w > 0.5;
     let highlight = highlight_add(raw_tag);
-    var lit_rgb = base.rgb * in.primary;
+    var lit_rgb = base.rgb * wet_hook::snow_light(in.primary, snow_w_m);
     if (is_wmo) {
         lit_rgb = base.rgb * m.tint.rgb * in.primary;
         if (is_interior && m.tint.w > 1.5) {
@@ -2080,7 +2176,8 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             lane_rgb = mix(shade_rgb, lane_rgb, shadow_term);
         }
         if (points_bound || moon_dim || moon_add || sun_shadowed) {
-            lit_rgb = select(base.rgb, base.rgb * m.tint.rgb, is_wmo) * lane_rgb;
+            lit_rgb = select(base.rgb, base.rgb * m.tint.rgb, is_wmo)
+                * wet_hook::snow_light(lane_rgb, snow_w_m);
         }
     }
     // MONKEY (model relief): the relief's change to the vertex's sky light, added per fragment. The

@@ -28,16 +28,16 @@ use crate::world_point::TerrainHeights;
 use super::{textures, AmbientState, AmbientTick, LeafPalette};
 
 // ===== Pool sizes and fields =====
-const FOG_MAX: usize = 110;
-const FOG_HALF: f32 = 70.0;
+const FOG_MAX: usize = 150;
+const FOG_HALF: f32 = 60.0;
 const ASH_MAX: usize = 650;
 const ASH_HALF: f32 = 36.0;
 const EMBER_MAX: usize = 90;
 const EMBER_HALF: f32 = 30.0;
 const DUST_MAX: usize = 450;
 const DUST_HALF: f32 = 36.0;
-const LEAF_MAX: usize = 80;
-const LEAF_HALF: f32 = 28.0;
+const LEAF_MAX: usize = 240;
+const LEAF_HALF: f32 = 22.0;
 
 /// The sprite textures; the stream withholds a draw until its texture loads.
 #[derive(Resource)]
@@ -235,8 +235,10 @@ fn simulate_ambient(
                         0.0,
                         rand_range(rng, -FOG_HALF, FOG_HALF),
                     );
-                p.half_w = rand_range(rng, 7.0, 13.0);
-                p.half_h = rand_range(rng, 2.2, 3.8);
+                // MONKEY (ambient 3): banks 16-30 yd wide and 3.6-6.4 yd tall, sitting on the
+                // ground; the dense body hugs the first two yards.
+                p.half_w = rand_range(rng, 8.0, 15.0);
+                p.half_h = rand_range(rng, 1.8, 3.2);
                 p.drift = Vec2::new(rand_range(rng, -0.3, 0.3), rand_range(rng, -0.3, 0.3));
                 p.age = 0.0;
                 p.ground = ground_at(&heights, p.pos, cam_pos.y - 2.0);
@@ -254,7 +256,9 @@ fn simulate_ambient(
                 // Eased so a puff glides over a step in the heightfield.
                 p.ground += (g - p.ground) * (dt * 2.0).min(1.0);
             }
-            p.pos.y = p.ground + p.half_h * 0.45;
+            // The quad's bottom edge just under the ground: its feathered foot meets the terrain
+            // and the dense body (the texture's low ellipse) hugs the first yard or two.
+            p.pos.y = p.ground + p.half_h * 0.92;
         }
     } else {
         fog.iter_mut().for_each(|p| p.live = false);
@@ -401,12 +405,17 @@ fn simulate_ambient(
     }
 
     // ===== Leaves =====
-    let leaf_active = LEAF_MAX as f32 * gain.max(0.35) * state.leaves * (0.45 + 0.9 * gust);
+    let leaf_active = LEAF_MAX as f32 * gain.max(0.35) * state.leaves * (0.7 + 0.6 * gust);
     if leaf_active > 0.0 || leaves.iter().any(|l| l.live) {
         let push = wdir * (0.4 + 2.4 * gust);
         for (i, l) in leaves.iter_mut().enumerate() {
             let done = l.landed.is_some_and(|t| t > LEAF_REST_S);
-            if !l.live || done {
+            // MONKEY (ambient 3): a leaf far above or below the eye never lands near it (a forced
+            // layer spawns during the loading screen, at the pre-world camera height, and those
+            // leaves then fell for minutes out of sight while the xz wrap kept them "live"):
+            // respawn it around the camera.
+            let lost = l.live && l.landed.is_none() && (l.pos.y - cam_pos.y).abs() > 45.0;
+            if !l.live || done || lost {
                 if share(leaf_active, i) <= 0.0 {
                     l.live = false;
                     continue;
@@ -418,7 +427,7 @@ fn simulate_ambient(
                         0.0,
                         rand_range(rng, -LEAF_HALF, LEAF_HALF),
                     );
-                p.y = ground_at(&heights, p, cam_pos.y - 2.0) + rand_range(rng, 5.0, 16.0);
+                p.y = ground_at(&heights, p, cam_pos.y - 2.0) + rand_range(rng, 3.0, 13.0);
                 l.pos = p;
                 l.fall = rand_range(rng, 0.7, 1.3);
                 let a = rand_range(rng, 0.0, std::f32::consts::TAU);
@@ -433,7 +442,7 @@ fn simulate_ambient(
                 .normalize_or(Vec3::X);
                 l.spin = rand_range(rng, 2.0, 5.0) * if rand01(rng) < 0.5 { -1.0 } else { 1.0 };
                 l.yaw = rand_range(rng, 0.0, std::f32::consts::TAU);
-                l.size = rand_range(rng, 0.13, 0.22);
+                l.size = rand_range(rng, 0.22, 0.34);
                 l.age = 0.0;
                 l.landed = None;
                 let (color, game) = leaf_color(state.leaf_palette, rng);
@@ -505,6 +514,28 @@ fn leaf_color(palette: LeafPalette, rng: &mut u32) -> ([f32; 3], bool) {
     }
 }
 
+/// The scene's matte light on the CPU, as the effect shader's `EFFECT_LIT` computes it (N = world
+/// up), floored so a sprite never goes black at night. The ambient draws are unlit on the GPU, like
+/// the precipitation's, and carry this in their vertex colour instead.
+fn scene_light(l: &WowLighting, floor: f32) -> Vec3 {
+    let to_sun = -l.sun_dir.normalize_or(Vec3::NEG_Y);
+    let lit = Vec3::from(l.ambient) + Vec3::from(l.diffuse) * to_sun.y.max(0.0);
+    lit.clamp(Vec3::ZERO, Vec3::ONE).max(Vec3::splat(floor))
+}
+
+/// The ground-fog tint: a pale mist lit by the scene (a cool white times the scene light's
+/// brightness, floored so it still reads as mist at night), nudged toward the live fog colour so
+/// dawn stays warm and Duskwood stays blue.
+/// MONKEY (ambient 3): the old tint (`fog × 1.25 + lit × 0.3`) followed the fog colour, which in a
+/// dark zone is nearly the scene's own colour, so the banks vanished against it.
+fn fog_tint(l: &WowLighting) -> Vec3 {
+    let f = Vec3::from(l.fog_color);
+    let lit = scene_light(l, 0.32);
+    let bright = lit.max_element().max(f.max_element() * 1.3).clamp(0.32, 0.92);
+    let mist = Vec3::new(0.86, 0.9, 0.96) * bright;
+    (mist * 0.72 + f * 0.38 + Vec3::splat(0.03)).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
 /// Pushes one quad, camera-relative, perimeter order (bl, br, tr, tl).
 fn quad(out: &mut Vec<EffectVertex>, c: Vec3, r: Vec3, u: Vec3, color: [f32; 4]) {
     for (pos, uv) in [
@@ -529,10 +560,15 @@ fn push_ambient(
     lighting: Res<WowLighting>,
     cam: Query<(Entity, &GlobalTransform), With<WorldCamera>>,
     mut quads: ResMut<EffectQuads>,
+    // `WOW_AMBIENT_DUMP`: the 1 s log timer.
+    time: Res<Time>,
+    images: Res<Assets<Image>>,
+    mut dump_acc: Local<f32>,
 ) {
     let (Some(pools), Some(assets)) = (pools, assets) else {
         return;
     };
+    let v_start = quads.verts.len();
     if state.indoors {
         return;
     }
@@ -544,15 +580,14 @@ fn push_ambient(
     let up = cam_tf.up().as_vec3();
     let gain = state.density_gain;
     let clock = pools.clock;
-    let spec = |texture: &Handle<Image>,
-                blend: EffectBlend,
-                fog: EffectFog,
-                lighting: EffectLighting| EffectDrawSpec {
+    // Unlit on the GPU, like the precipitation's draws (`weather::precip::push_precip`): the light
+    // is folded into the vertex colours above a floor, so night never multiplies a sprite to black.
+    let spec = |texture: &Handle<Image>, blend: EffectBlend, fog: EffectFog| EffectDrawSpec {
         cam: cam_entity,
         texture: texture.id(),
         blend,
         fog,
-        lighting,
+        lighting: EffectLighting::None,
         anchor: eye,
         bias: 0.0,
         raster_bias: 0,
@@ -568,9 +603,7 @@ fn push_ambient(
     let fog_active = FOG_MAX as f32 * gain.max(0.35) * state.fog;
     if fog_active > 0.0 {
         let flat_right = right.with_y(0.0).normalize_or(Vec3::X);
-        let f = Vec3::from(lighting.fog_color);
-        let lit = Vec3::from(lighting.ambient) + Vec3::from(lighting.diffuse) * 0.35;
-        let c = (f * 0.75 + lit * 0.3).clamp(Vec3::ZERO, Vec3::ONE);
+        let c = fog_tint(&lighting);
         let start = quads.begin();
         for (i, p) in pools.fog.iter().enumerate() {
             if !p.live {
@@ -581,8 +614,8 @@ fn push_ambient(
             let a = FOG_ALPHA
                 * share(fog_active, i)
                 * smoothstep(0.0, 4.0, p.age)
-                * smoothstep(3.0, 14.0, d)
-                * (1.0 - smoothstep(FOG_HALF - 18.0, FOG_HALF, d));
+                * smoothstep(2.0, 9.0, d)
+                * (1.0 - smoothstep(FOG_HALF - 16.0, FOG_HALF, d));
             if a <= 0.003 {
                 continue;
             }
@@ -596,11 +629,12 @@ fn push_ambient(
         }
         quads.commit_quads(
             start,
-            spec(&assets.puff, EffectBlend::Alpha, EffectFog::Scene, EffectLighting::None),
+            spec(&assets.puff, EffectBlend::Alpha, EffectFog::Scene),
         );
     }
 
     // ===== Ash flakes (lit) and dust motes (lit) =====
+    let mote_light = scene_light(&lighting, 0.3);
     let motes = |out: &mut Vec<EffectVertex>, list: &[Mote], active: f32, half: f32, alpha: f32| {
         for (i, m) in list.iter().enumerate() {
             if !m.live {
@@ -620,7 +654,8 @@ fn push_ambient(
             let (s, c) = (m.spin * clock + m.phase).sin_cos();
             let r = (right * c + up * s) * m.size;
             let u = (up * c - right * s) * m.size;
-            quad(out, rel, r, u, [m.color[0], m.color[1], m.color[2], a]);
+            let c = Vec3::from(m.color) * mote_light;
+            quad(out, rel, r, u, [c.x, c.y, c.z, a]);
         }
     };
     let ash_active = ASH_MAX as f32 * gain * state.ash;
@@ -629,7 +664,7 @@ fn push_ambient(
         motes(&mut quads.verts, &pools.ash, ash_active, ASH_HALF, 0.9);
         quads.commit_quads(
             start,
-            spec(&assets.flake, EffectBlend::Alpha, EffectFog::Scene, EffectLighting::Scene),
+            spec(&assets.flake, EffectBlend::Alpha, EffectFog::Scene),
         );
     }
     let dust_active = DUST_MAX as f32 * gain * state.dust;
@@ -638,7 +673,7 @@ fn push_ambient(
         motes(&mut quads.verts, &pools.dust, dust_active, DUST_HALF, 0.55);
         quads.commit_quads(
             start,
-            spec(&assets.dot, EffectBlend::Alpha, EffectFog::Scene, EffectLighting::Scene),
+            spec(&assets.dot, EffectBlend::Alpha, EffectFog::Scene),
         );
     }
 
@@ -673,12 +708,16 @@ fn push_ambient(
         }
         quads.commit_quads(
             start,
-            spec(&assets.dot, EffectBlend::Add, EffectFog::Black, EffectLighting::None),
+            spec(&assets.dot, EffectBlend::Add, EffectFog::Black),
         );
     }
 
     // ===== Leaves (lit), two draws by texture =====
     if pools.leaves.iter().any(|l| l.live) {
+        let leaf_light = scene_light(&lighting, 0.35);
+        // MONKEY (ambient 3): a tumbling leaf flashes as its face turns to the sun (either side).
+        let to_sun = -lighting.sun_dir.normalize_or(Vec3::NEG_Y);
+        let sun_rgb = Vec3::from(lighting.diffuse).clamp(Vec3::ZERO, Vec3::ONE);
         for (game, tex) in [(false, &assets.leaf), (true, &assets.game_leaf)] {
             let start = quads.begin();
             for l in pools.leaves.iter() {
@@ -706,19 +745,39 @@ fn push_ambient(
                     rel,
                     r,
                     u,
-                    [l.color[0], l.color[1], l.color[2], a],
+                    {
+                        let facing = (l.rot * Vec3::Z).dot(to_sun).abs();
+                        let glint = facing * facing * facing * 0.55;
+                        let c = (Vec3::from(l.color) * (leaf_light + sun_rgb * glint))
+                            .min(Vec3::splat(1.6));
+                        [c.x, c.y, c.z, a]
+                    },
                 );
             }
             quads.commit_quads(
                 start,
-                spec(tex, EffectBlend::Alpha, EffectFog::Scene, EffectLighting::Scene),
+                spec(tex, EffectBlend::Alpha, EffectFog::Scene),
             );
         }
+    }
+
+    if super::dump_enabled() && super::dump_tick(&mut dump_acc, time.delta_secs()) {
+        info!(
+            "ambient particles: live fog {} ash {} embers {} dust {} leaves {} (falling {}); {} quads pushed; game leaf texture {}",
+            pools.fog.iter().filter(|p| p.live).count(),
+            pools.ash.iter().filter(|m| m.live).count(),
+            pools.embers.iter().filter(|m| m.live).count(),
+            pools.dust.iter().filter(|m| m.live).count(),
+            pools.leaves.iter().filter(|l| l.live).count(),
+            pools.leaves.iter().filter(|l| l.live && l.landed.is_none()).count(),
+            (quads.verts.len() - v_start) / 4,
+            if images.contains(&assets.game_leaf) { "loaded" } else { "NOT loaded" },
+        );
     }
 }
 
 /// The ground fog puff's peak alpha; many overlap, so each is thin.
-const FOG_ALPHA: f32 = 0.2;
+const FOG_ALPHA: f32 = 0.5;
 
 pub(super) fn register(app: &mut App) {
     app.add_systems(

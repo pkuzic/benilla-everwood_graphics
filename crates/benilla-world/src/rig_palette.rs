@@ -45,7 +45,8 @@ pub(crate) fn rig_origin_region_bytes() -> u64 {
 /// tables: last, because `wow_model.wgsl` declares them as the struct's one runtime-sized array.
 pub(crate) fn palette_region_offset() -> u64 {
     // MONKEY: include the zero-default surface table before the palette tail.
-    crate::instance_surface::region_offset() + crate::instance_surface::region_bytes()
+    // MONKEY (snow body): and the snow table after it.
+    crate::instance_snow::region_offset() + crate::instance_snow::region_bytes()
 }
 
 /// Total bytes the slot-indexed regions add to every `wow_light`-layout buffer.
@@ -56,6 +57,7 @@ pub(crate) fn palette_regions_bytes() -> u64 {
         + crate::mat_anim_table::region_bytes()
         + crate::straddle::region_bytes()
         + crate::instance_surface::region_bytes() // MONKEY: includes every LightBlob booth/portrait allocation.
+        + crate::instance_snow::region_bytes() // MONKEY (snow body).
         + MAX_PALETTE_BONES as u64 * BONE_BYTES
 }
 
@@ -606,6 +608,10 @@ fn free_rig_skin(mut world: DeferredWorld, ctx: HookContext) {
         world.get_resource_mut::<crate::instance_surface::InstanceSurfaceParams>()
     {
         surface.clear(slot);
+    }
+    // MONKEY (snow body): nor its snow.
+    if let Some(mut snow) = world.get_resource_mut::<crate::instance_snow::InstanceSnowParams>() {
+        snow.clear(slot);
     }
     // And the straddle waterline, for the same reason.
     if let Some(mut clips) = world.get_resource_mut::<crate::straddle::WaterClips>() {
@@ -1240,10 +1246,14 @@ mod tests {
             crate::straddle::region_bytes(),
             "the surface table follows the straddle clip table" // MONKEY: layout fence.
         );
-        // MONKEY: vec4 surface rows directly precede the runtime palette array.
+        // MONKEY: vec4 surface rows, then the snow rows, precede the runtime palette array.
         assert_eq!(
-            palette_region_offset() - crate::instance_surface::region_offset(),
+            crate::instance_snow::region_offset() - crate::instance_surface::region_offset(),
             crate::instance_surface::region_bytes()
+        );
+        assert_eq!(
+            palette_region_offset() - crate::instance_snow::region_offset(),
+            crate::instance_snow::region_bytes()
         );
         assert_eq!(
             crate::instance_surface::region_bytes(),
@@ -1257,6 +1267,7 @@ mod tests {
                 + crate::mat_anim_table::region_bytes()
                 + crate::straddle::region_bytes()
                 + crate::instance_surface::region_bytes() // MONKEY: full buffer size.
+                + crate::instance_snow::region_bytes() // MONKEY (snow body).
                 + (MAX_PALETTE_BONES as u64) * BONE_BYTES
         );
         // One `vec4` a slot: the shader declares `array<vec4<f32>, 2048>`.

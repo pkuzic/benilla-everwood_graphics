@@ -104,16 +104,20 @@ fn build(size: u32, texel: impl Fn(f32, f32) -> (f32, f32)) -> Image {
     image
 }
 
-/// A soft fog bank puff: a wide ellipse with a billowing noisy rim, densest low, feathered at the
-/// bottom so the quad's ground cut never shows.
+/// A soft fog bank puff: an ellipse with a billowing noisy rim, its centre low so the bank is
+/// densest near the ground, feathered at the bottom so the quad's ground cut never shows.
 pub(super) fn fog_puff() -> Image {
     build(64, |u, v| {
         let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
-        let r = (x * x + y * y).sqrt();
+        // The body's centre sits low (y = 0.35, v ≈ 0.68): a bank is densest near the ground and
+        // thins upward over the quad's taller upper part.
+        let dy = y - 0.35;
+        let dy = if dy < 0.0 { dy / 1.35 } else { dy / 0.65 };
+        let r = (x * x + dy * dy).sqrt();
         let n = fbm(u, v, 11);
-        let body = 1.0 - smooth(0.35, 1.0, r + (n - 0.5) * 0.55);
-        // Feather the bottom edge (v → 1) and thin the top.
-        let feather = 1.0 - smooth(0.7, 0.98, v);
+        let body = 1.0 - smooth(0.3, 1.0, r + (n - 0.5) * 0.55);
+        // Feather the very bottom edge (v → 1), where the quad meets the terrain.
+        let feather = 1.0 - smooth(0.86, 0.99, v);
         let a = body * feather * (0.55 + 0.45 * n);
         (0.9 + 0.1 * n, a)
     })
