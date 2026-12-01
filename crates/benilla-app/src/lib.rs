@@ -348,8 +348,10 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // most of First / PreUpdate / StateTransition / Last and the Fixed* schedules in the schedules' own
     // self time (multi-threaded dispatch of many tiny systems, gizmo contexts per fixed step) with their
     // systems under a millisecond together — the same overhead Update/PostUpdate/Extract shed above.
-    // `WOW_MT_SCHEDULES=1` restores the multi-threaded executor for all of them.
-    if std::env::var_os("WOW_MT_SCHEDULES").is_none() {
+    // OPT-IN (`WOW_ST_SCHEDULES=1`): with it on by default the client panicked entering character select
+    // (`char_select::debug_select_dialog` ran before `CharSelectEnteredAt` existed) — some systems rely on
+    // the multi-threaded executor's incidental order. Off until those orderings are made explicit.
+    if std::env::var_os("WOW_ST_SCHEDULES").is_some() {
         fn single(app: &mut App, label: impl bevy::ecs::schedule::ScheduleLabel) {
             app.edit_schedule(label, |s| {
                 s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
@@ -367,7 +369,7 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
         single(&mut app, FixedLast);
         println!(
             "executor: First/PreUpdate/StateTransition/Last/SpawnScene/Fixed* -> single-threaded \
-             (the default; WOW_MT_SCHEDULES=1 for MT)"
+             (opt-in WOW_ST_SCHEDULES=1)"
         );
     }
     // The build banner ships in every build: which build produced a log is the first thing a report
