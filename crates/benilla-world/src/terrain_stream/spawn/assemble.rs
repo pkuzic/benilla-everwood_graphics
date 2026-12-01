@@ -50,6 +50,23 @@ pub struct SpawnedModel {
     pub by_batch: Vec<Option<Entity>>,
     /// The anim host, when the model animates.
     pub host: Option<PlacementHost>,
+    /// MONKEY (farres): index-parallel with `submeshes`, `Some(entity-path label)` for a batch an
+    /// [`AssembleMode::Far`] call left for the near half; all `None` in the other modes.
+    pub deferred: Vec<Option<&'static str>>,
+}
+
+/// MONKEY (farres, perf step 3 A1): which half of a world-static placement a call assembles;
+/// `None` in [`spawn_model_entities`]'s `split` argument assembles everything, as before.
+#[derive(Clone, Copy)]
+pub enum AssembleMode<'a> {
+    /// The far half: the retained-pass and merge diverts run exactly as in a whole assembly, but a batch that
+    /// falls through to the entity path spawns nothing and is marked in [`SpawnedModel::deferred`];
+    /// no anim host is spawned (the batches still classify as animated when one would be).
+    Far,
+    /// The near half: only the batches `Far` marked (by index, with the census label `Far` found),
+    /// as entities, with the anim host; the caller passes no merge or retained-pass site, as those
+    /// batches are already there.
+    Near(&'a [Option<&'static str>]),
 }
 
 /// Spawns a model's submeshes at `transform`. A transport's props pass a doodad-local `transform`
@@ -102,7 +119,15 @@ pub fn spawn_model_entities(
         &mut crate::static_gx::StaticGx,
         crate::static_gx::GxSite<'_>,
     )>,
+    // MONKEY (farres): `None` (the whole placement) everywhere but the far-residency lane of the
+    // world streamer, which assembles a placement's far and near halves separately.
+    split: Option<AssembleMode<'_>>,
 ) -> SpawnedModel {
+    let far = matches!(split, Some(AssembleMode::Far));
+    let near_mask = match split {
+        Some(AssembleMode::Near(mask)) => Some(mask),
+        _ => None,
+    };
     // The caller's gate, else the bare sphere of a mover's prop, whose `transform` is parent-local:
     // its host's gate re-centres it in world space each frame ([`CarriedSphere`]).
     let carried = fade.is_none();
@@ -123,10 +148,19 @@ pub fn spawn_model_entities(
                 || !m.emitters.is_empty()
                 || !m.ribbons.is_empty()
         })
+        .filter(|_| !far)
         .and_then(|(m, _)| crate::doodad_anim::spawn_anim_host(commands, m, transform));
+    // MONKEY (farres): the far half spawns no host but classifies as if it had one.
+    let would_animate = far
+        && m2.is_some_and(|(m, _)| {
+            (submeshes.iter().any(|s| s.billboard.is_none())
+                || !m.emitters.is_empty()
+                || !m.ribbons.is_empty())
+                && crate::doodad_anim::would_spawn_anim_host(m)
+        });
     // Captures freeze material-alpha clocks at 0, for deterministic frames.
     let mat_frozen = crate::dev_state::deterministic_run();
-    let animated = host.is_some();
+    let animated = host.is_some() || would_animate;
     let rig_root = host.as_ref().map(|h| h.root);
     // Every M2 batch, with whether it is a card, for the transparent order's instance.
     let mut sorted: Vec<(Entity, bool)> = Vec::new();
@@ -138,6 +172,7 @@ pub fn spawn_model_entities(
     let mut lazy_parts: Vec<Entity> = Vec::new();
     // Every `continue` below leaves its batch's `None` in place.
     let mut by_batch: Vec<Option<Entity>> = vec![None; submeshes.len()];
+    let mut deferred: Vec<Option<&'static str>> = vec![None; submeshes.len()];
     // Coplanar siblings ride one lane: two batches naming one skin section draw the same
     // triangles, which the reference draws from one vertex array under LEQUAL, so the later wins
     // exactly (`0x70c190`). Split across lanes, the two reach each vertex by different float
@@ -149,6 +184,14 @@ pub fn spawn_model_entities(
             .collect::<Vec<_>>(),
     );
     for (batch_idx, sub) in submeshes.iter().enumerate() {
+        // MONKEY (farres): the near half builds only what the far half left.
+        let near_why = match near_mask {
+            Some(m) => match m.get(batch_idx).copied().flatten() {
+                Some(why) => Some(why),
+                None => continue,
+            },
+            None => None,
+        };
         // A missing form is a broken caller contract: skip the batch rather than panic.
         let Some((stat_mesh, stat_aabb)) = forms.stat.get(batch_idx) else {
             continue;
@@ -318,7 +361,8 @@ pub fn spawn_model_entities(
         } else {
             Vec4::from((fade.center, fade.radius))
         };
-        if crate::static_merge::census_enabled() {
+        // The near half's batches were tallied by the far half.
+        if crate::static_merge::census_enabled() && near_mask.is_none() {
             let key = merge
                 .as_ref()
                 .and_then(|(_, site)| site.census_key(batch_idx, merge_mat, &transform));
@@ -503,6 +547,14 @@ pub fn spawn_model_entities(
             {
                 continue;
             }
+        }
+        // MONKEY (farres): everything past here makes the batch's entity; the far half leaves it.
+        if far {
+            deferred[batch_idx] = Some(why);
+            continue;
+        }
+        if let Some(label) = near_why {
+            why = label;
         }
         // Register both materials for the UV scroll of either stage (idempotent per material). A
         // per-sequence set replaces the shared loop when there is a host to read; a period-0 loop
@@ -749,6 +801,7 @@ pub fn spawn_model_entities(
         entities: out,
         by_batch,
         host: placement_host,
+        deferred,
     }
 }
 

@@ -1,10 +1,12 @@
 //! Spawns streamed placements as their model assets land, under a per-frame time and count budget.
 
 mod assemble;
+pub(super) mod far;
 mod fx;
 pub(crate) mod prop_light;
 
-pub use assemble::{spawn_model_entities, SpawnedModel};
+pub use assemble::{spawn_model_entities, AssembleMode, SpawnedModel};
+pub(super) use far::FarDoodad;
 // MONKEY (GO room claims): `carried_light_claims` is the placed lanes' claim rule reached from
 // the app side, for a light a WMO's own tables never named (a brazier GameObject).
 pub use fx::{carried_light_claims, point_light, CarriedClaimSet};
@@ -155,8 +157,11 @@ pub(super) fn spawn_loaded_placements(
         by_id,
         materials: mat_cache,
         pending_spawns,
+        far_fresh,
         ..
     } = placements;
+    // MONKEY (farres): set when this pass left a near half for the ring to realise.
+    let mut placements_far_fresh = false;
 
     // At most `SPAWN_BUDGET` per frame, resumed next frame through the `spawned` flags; the check
     // follows the work, so every frame spawns at least one.
@@ -232,10 +237,15 @@ pub(super) fn spawn_loaded_placements(
                         id: unique_id,
                         detail: format!("emitters: {}", m.emitters.len()),
                     });
+                    // MONKEY (farres, perf step 3 A1): a doodad whose every entity-path draw is
+                    // faded out past the near ring spawns its far half only; `far` realises the
+                    // rest inside the ring.
+                    let defer = far::defers(radius);
                     let SpawnedModel {
                         entities: mut ents,
                         by_batch,
                         host,
+                        deferred,
                     } = spawn_model_entities(
                         &mut commands,
                         mat_cache,
@@ -265,6 +275,7 @@ pub(super) fn spawn_loaded_placements(
                         staticgx
                             .as_deref_mut()
                             .map(|gx| (gx, crate::static_gx::GxSite::Doodad { owner: p.owner })),
+                        defer.then_some(AssembleMode::Far),
                     );
                     // ADT doodads are exterior scene: from inside a WMO they draw only through a
                     // portal window (`0x683700`, fed only by the per-window walk `0x682fa0`).
@@ -297,44 +308,50 @@ pub(super) fn spawn_loaded_placements(
                             welds.add_tile(p.owner, verts, tris);
                         }
                     }
-                    spawn_emitters_for(
-                        &mut commands,
-                        &m.emitters,
-                        p.transform,
-                        host.as_ref(),
-                        &fade,
-                        &mut ents,
-                    );
-                    spawn_ribbons_for(
-                        &mut commands,
-                        &m.ribbons,
-                        p.transform,
-                        host.as_ref(),
-                        ents.first().copied(),
-                        &fade,
-                    );
-                    // MONKEY (fire GO lights): `true` — an ADT map doodad's campfire/wall
-                    // torch/brazier takes a SYNTHESISED light when it authors none; outdoors
-                    // there is no MOLT fixture beside it and nothing else would light it.
-                    // Empty dedupe list: an ADT map doodad belongs to no WMO, so there is no MOLT
-                    // table its flame could be duplicating.
-                    // MONKEY (torch owner exclusion): where this placement's own lights start in
-                    // `ents`, so they — and ONLY they — can be tagged with its identity below.
-                    let lights_from = ents.len();
-                    spawn_lights_for(
-                        &mut commands,
-                        &m.lights,
-                        p.transform,
-                        None,
-                        true,
-                        &[],
-                        // MONKEY (portal claims): an ADT map doodad belongs to no building, so
-                        // there is no group table to claim a room in — the packer leaves its
-                        // light ungated, exactly as before.
-                        None,
-                        &mut ents,
-                    );
-                    tag_light_owner(&mut commands, &ents[lights_from..], &object);
+                    if defer {
+                        // The near half (parts, host, emitters, ribbons, lights) waits for the ring.
+                        p.far = far::FarDoodad::for_model(m, deferred, shade, None, &object);
+                        placements_far_fresh |= p.far.is_some();
+                    } else {
+                        spawn_emitters_for(
+                            &mut commands,
+                            &m.emitters,
+                            p.transform,
+                            host.as_ref(),
+                            &fade,
+                            &mut ents,
+                        );
+                        spawn_ribbons_for(
+                            &mut commands,
+                            &m.ribbons,
+                            p.transform,
+                            host.as_ref(),
+                            ents.first().copied(),
+                            &fade,
+                        );
+                        // MONKEY (fire GO lights): `true` — an ADT map doodad's campfire/wall
+                        // torch/brazier takes a SYNTHESISED light when it authors none; outdoors
+                        // there is no MOLT fixture beside it and nothing else would light it.
+                        // Empty dedupe list: an ADT map doodad belongs to no WMO, so there is no MOLT
+                        // table its flame could be duplicating.
+                        // MONKEY (torch owner exclusion): where this placement's own lights start in
+                        // `ents`, so they — and ONLY they — can be tagged with its identity below.
+                        let lights_from = ents.len();
+                        spawn_lights_for(
+                            &mut commands,
+                            &m.lights,
+                            p.transform,
+                            None,
+                            true,
+                            &[],
+                            // MONKEY (portal claims): an ADT map doodad belongs to no building, so
+                            // there is no group table to claim a room in — the packer leaves its
+                            // light ungated, exactly as before.
+                            None,
+                            &mut ents,
+                        );
+                        tag_light_owner(&mut commands, &ents[lights_from..], &object);
+                    }
                     tag_world_object(&mut commands, &ents, &object);
                     if let Some((target, r)) = fade_near_target() {
                         let pos = p.transform.translation;
@@ -490,6 +507,7 @@ pub(super) fn spawn_loaded_placements(
                                 )
                             })
                         }),
+                        None, // MONKEY (farres): a building is always whole (portals, panes, MOLT)
                     );
                     if let Some((target, r)) = fade_near_target() {
                         let pos = p.transform.translation;
@@ -796,9 +814,13 @@ pub(super) fn spawn_loaded_placements(
                     d.light.inspector_label()
                 ),
             });
+            // MONKEY (farres, perf step 3 A1): as at the ADT site, a prop that fades out inside
+            // the near ring spawns its far half only.
+            let defer = far::defers(radius);
             let SpawnedModel {
                 entities: mut ents,
                 host,
+                deferred,
                 ..
             } = spawn_model_entities(
                 &mut commands,
@@ -850,6 +872,7 @@ pub(super) fn spawn_loaded_placements(
                     }
                     _ => None,
                 },
+                defer.then_some(AssembleMode::Far),
             );
             // A despawn hook returns the slot to the table. A prop whose every batch merged spawns
             // a bare carrier for it, since a blob cannot own one prop's slot.
@@ -869,7 +892,8 @@ pub(super) fn spawn_loaded_placements(
             // group's MODR list), so a prop is drawn from any of them. The anim-host root is
             // skipped, as at the ADT site.
             let anim_root = host.as_ref().map(|h| h.root);
-            if let (Some(instance), false) = (portal_instance, d.groups.is_empty()) {
+            // A far-only prop's `ents` hold no parts (its probe carrier at most): nothing to cull.
+            if let (Some(instance), false, false) = (portal_instance, d.groups.is_empty(), defer) {
                 for &entity in ents.iter().filter(|e| Some(**e) != anim_root) {
                     commands.entity(entity).insert((
                         WmoGroupVis {
@@ -902,50 +926,55 @@ pub(super) fn spawn_loaded_placements(
                     welds.add_prop(unique_id, verts, tris);
                 }
             }
-            spawn_emitters_for(
-                &mut commands,
-                &m.emitters,
-                d.transform,
-                host.as_ref(),
-                &fade,
-                &mut ents,
-            );
-            spawn_ribbons_for(
-                &mut commands,
-                &m.ribbons,
-                d.transform,
-                host.as_ref(),
-                ents.first().copied(),
-                &fade,
-            );
-            // MONKEY (torch owner exclusion): as at the ADT site — the prop's OWN lights only.
-            let lights_from = ents.len();
-            spawn_lights_for(
-                &mut commands,
-                &m.lights,
-                d.transform,
-                fade.room.as_ref(), // the prop's glow rides its rooms like its mesh (0689)
-                // MONKEY (interior prop lights): a synthesised flame/lamp light is accepted for
-                // EVERY WMO prop now, indoors included. This was `matches!(d.light,
-                // PropLight::Exterior)` — exterior-group props only — on the reasoning that a
-                // building's artists put a MOLT fixture at each of its indoor flames, so a
-                // synthesised twin would double-light the interiors the lane is calibrated
-                // against. The `wmolamps` sweep measures that assumption at 30% true: of the
-                // 14,937 props corpus-wide whose model would synthesise a light, only 4,477 have
-                // an authored fixture within `MODD_SYNTH_DEDUPE`. The Stormwind Bank's ceiling
-                // lanterns, the Crawford Winery's lanterns and the Wizard's Sanctum's candelabras
-                // are all in the other 70% and lit nothing at all. The DEDUPE below, not the
-                // group class, is what holds the double-lighting back where the assumption is
-                // true (NSabbey pairs 41 of its 42 flames with a fixture, and keeps 0).
-                true,
-                // …so skip a flame an authored fixture already stands at.
-                &molt_world,
-                // MONKEY (portal claims): and give the kept ones the same room claims a MOLT
-                // fixture gets, or the gate would refuse a lantern in the room it hangs in.
-                claims.as_ref(),
-                &mut ents,
-            );
-            tag_light_owner(&mut commands, &ents[lights_from..], &object);
+            if defer {
+                d.far = far::FarDoodad::for_model(m, deferred, shade, interior_slot, &object);
+                placements_far_fresh |= d.far.is_some();
+            } else {
+                spawn_emitters_for(
+                    &mut commands,
+                    &m.emitters,
+                    d.transform,
+                    host.as_ref(),
+                    &fade,
+                    &mut ents,
+                );
+                spawn_ribbons_for(
+                    &mut commands,
+                    &m.ribbons,
+                    d.transform,
+                    host.as_ref(),
+                    ents.first().copied(),
+                    &fade,
+                );
+                // MONKEY (torch owner exclusion): as at the ADT site — the prop's OWN lights only.
+                let lights_from = ents.len();
+                spawn_lights_for(
+                    &mut commands,
+                    &m.lights,
+                    d.transform,
+                    fade.room.as_ref(), // the prop's glow rides its rooms like its mesh (0689)
+                    // MONKEY (interior prop lights): a synthesised flame/lamp light is accepted for
+                    // EVERY WMO prop now, indoors included. This was `matches!(d.light,
+                    // PropLight::Exterior)` — exterior-group props only — on the reasoning that a
+                    // building's artists put a MOLT fixture at each of its indoor flames, so a
+                    // synthesised twin would double-light the interiors the lane is calibrated
+                    // against. The `wmolamps` sweep measures that assumption at 30% true: of the
+                    // 14,937 props corpus-wide whose model would synthesise a light, only 4,477 have
+                    // an authored fixture within `MODD_SYNTH_DEDUPE`. The Stormwind Bank's ceiling
+                    // lanterns, the Crawford Winery's lanterns and the Wizard's Sanctum's candelabras
+                    // are all in the other 70% and lit nothing at all. The DEDUPE below, not the
+                    // group class, is what holds the double-lighting back where the assumption is
+                    // true (NSabbey pairs 41 of its 42 flames with a fixture, and keeps 0).
+                    true,
+                    // …so skip a flame an authored fixture already stands at.
+                    &molt_world,
+                    // MONKEY (portal claims): and give the kept ones the same room claims a MOLT
+                    // fixture gets, or the gate would refuse a lantern in the room it hangs in.
+                    claims.as_ref(),
+                    &mut ents,
+                );
+                tag_light_owner(&mut commands, &ents[lights_from..], &object);
+            }
             tag_world_object(&mut commands, &ents, &object);
             p.entities.extend(ents);
             d.spawned = true;
@@ -957,6 +986,7 @@ pub(super) fn spawn_loaded_placements(
             }
         }
     }
+    *far_fresh |= placements_far_fresh;
     activity.spawn_ms += t0.elapsed().as_secs_f32() * 1000.0;
 }
 
@@ -1018,6 +1048,7 @@ fn resolve_wmo_doodads(
                 groups: wmo.doodad_groups.get(di).cloned().unwrap_or_default(),
                 light,
                 spawned: false,
+                far: None,
             });
         }
     }
@@ -1280,6 +1311,7 @@ mod retire_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            far: None,
         }
     }
 
@@ -1290,6 +1322,7 @@ mod retire_tests {
             groups: Arc::from([]),
             light: PropLight::Exterior,
             spawned: false,
+            far: None,
         }
     }
 

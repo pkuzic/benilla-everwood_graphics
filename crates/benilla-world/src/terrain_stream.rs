@@ -355,15 +355,14 @@ pub(crate) struct Placements {
     /// The placements not yet latched collidable, which the residency publish looks at each frame
     /// and drops once ready; every register and respawn site adds to it.
     unsettled: bevy::platform::collections::HashSet<u32>,
+    /// MONKEY (farres): the spawner left a near half this frame; the ring rescans at once.
+    far_fresh: bool,
 }
 
 impl Placements {
     /// Every entity a registered placement owns; a placed part outside it is a doubled prop.
     pub(crate) fn owned(&self) -> std::collections::HashSet<Entity> {
-        self.by_id
-            .values()
-            .flat_map(|p| p.entities.iter().copied())
-            .collect()
+        self.by_id.values().flat_map(|p| p.all_entities()).collect()
     }
 
     /// MONKEY (weather 4 leaves): every leafy M2 tree placement ([`leaf_tree_path`])
@@ -421,6 +420,41 @@ struct Placement {
     chunks: Vec<(i32, i32)>,
     /// How many of [`Self::entities`] the root's own spawn made; the props' and their welds follow.
     root_entities: usize,
+    /// MONKEY (farres, perf step 3 A1): an ADT M2 doodad spawned far-only — its retained-pass
+    /// records, colliders and welds are up, its entity-path half is realised only inside the near
+    /// ring (`spawn::far`). `None` for a whole spawn, a WMO, or a doodad with no near half.
+    far: Option<spawn::FarDoodad>,
+}
+
+impl Placement {
+    /// MONKEY (farres): every entity this placement owns — its own list, a far doodad's realised
+    /// near half and each WMO prop's — taken out for a despawn; far states are reset with them.
+    fn drain_entities(&mut self) -> Vec<Entity> {
+        let mut out = std::mem::take(&mut self.entities);
+        if let Some(far) = self.far.take() {
+            out.extend(far.near);
+        }
+        for d in &mut self.doodads {
+            if let Some(far) = d.far.take() {
+                out.extend(far.near);
+            }
+        }
+        out
+    }
+
+    /// MONKEY (farres): every entity this placement owns, without taking them.
+    fn all_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.entities
+            .iter()
+            .chain(self.far.iter().flat_map(|f| f.near.iter()))
+            .chain(
+                self.doodads
+                    .iter()
+                    .filter_map(|d| d.far.as_ref())
+                    .flat_map(|f| f.near.iter()),
+            )
+            .copied()
+    }
 }
 
 /// How much of the world wanted around the view focus is there, read by the loading bar and by
@@ -679,6 +713,8 @@ impl Plugin for TerrainPlugin {
             .init_resource::<HullWelds>()
             .init_resource::<StaticMerge>()
             .init_resource::<crate::model_forms::ModelForms>()
+            // MONKEY (farres): the far-residency ring's counts, and their census line.
+            .init_resource::<spawn::far::FarResidencyStats>()
             .init_resource::<CurrentArea>()
             // MONKEY (reviewfix-a): the capture-only camera area (zone grading in captures).
             .init_resource::<CaptureCameraArea>()
@@ -709,6 +745,8 @@ impl Plugin for TerrainPlugin {
                     attach_inner_colliders,
                     furnish_tile_cells,
                     spawn_loaded_placements,
+                    // MONKEY (farres, perf step 3 A1): realise / drop far doodads' near halves.
+                    spawn::far::update_far_residency.run_if(spawn::far::enabled),
                     flush_hull_welds,
                     flush_static_merge,
                     sync_interior_volumes,
@@ -752,6 +790,12 @@ impl Plugin for TerrainPlugin {
             )
             // Ungated, so the last world's art drains at character select too.
             .add_systems(Update, scope_placement_art)
+            // MONKEY (farres): `WOW_ARCH_CENSUS=<t>` also prints the far-residency counts.
+            .add_systems(
+                Last,
+                spawn::far::log_far_census
+                    .run_if(|| std::env::var_os("WOW_ARCH_CENSUS").is_some()),
+            )
             // Ungated, so the density tracker never misses a boot-time config apply; ordered
             // before the residency publish, which reads the tiles whose clutter it rewrites.
             .add_systems(
@@ -1435,7 +1479,7 @@ fn monkey_repair_wmo_residency(
         warn!("MONKEY_WMO_RESIDENCY: uid={} instance={instance} lost with refs={}, re-registering building at {:?}",
             key as u32, p.refs, bevy_to_wow(p.transform.translation));
         placements.pending_spawns -= p.doodads.iter().filter(|d| !d.spawned).count();
-        for e in p.entities.drain(..) {
+        for e in p.drain_entities() {
             commands.entity(e).try_despawn();
         }
         p.doodads.clear();
@@ -1561,6 +1605,7 @@ fn register_doodad(
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            far: None,
         },
     );
     placements.pending_spawns += 1;
@@ -1597,6 +1642,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             map_box: Some(w.bounds),
             chunks: Vec::new(),
             root_entities: 0,
+            far: None,
         },
     );
     placements.pending_spawns += 1;
@@ -1847,7 +1893,7 @@ fn handoff_straddlers(
         };
         p.owner = new_owner;
         if p.spawned {
-            for e in p.entities.drain(..) {
+            for e in p.drain_entities() {
                 commands.entity(e).try_despawn();
             }
             p.spawned = false;
@@ -1879,13 +1925,14 @@ fn release_placement(
         None => false,
     };
     if drop_it {
-        if let Some(p) = placements.by_id.remove(&uid) {
+        if let Some(mut p) = placements.by_id.remove(&uid) {
             // Its unspawned model and props leave the pending count with it.
             placements.pending_spawns -=
                 usize::from(!p.spawned) + p.doodads.iter().filter(|d| !d.spawned).count();
             activity.placements_dropped += 1;
-            activity.placement_entities_dropped += p.entities.len() as u32;
-            for e in p.entities {
+            let entities = p.drain_entities();
+            activity.placement_entities_dropped += entities.len() as u32;
+            for e in entities {
                 commands.entity(e).try_despawn();
             }
         }
@@ -2074,6 +2121,7 @@ mod straddler_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            far: None,
         }
     }
 

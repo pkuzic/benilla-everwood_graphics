@@ -135,6 +135,19 @@ pub fn wants_rig(m: &M2Model) -> bool {
         )
 }
 
+/// MONKEY (farres): whether [`spawn_anim_host`] returns a host for this model, by its own gates
+/// (capture run, tier, sound arm), without spawning one. The far-residency pass classifies a
+/// deferred placement's batches as if the host existed, so its later realisation and the retained
+/// pass agree on which batches are entities.
+pub fn would_spawn_anim_host(m: &M2Model) -> bool {
+    if crate::dev_state::deterministic_run() {
+        return false;
+    }
+    let tier = classify(&m.skeleton, m.animations.as_ref());
+    let sound_arm = m.animations.as_ref().is_some_and(arms_for_sound);
+    !(matches!(tier, DoodadAnimTier::Static) && !sound_arm)
+}
+
 /// Spawn the animation host for one placed M2 that animates: a root at the placement transform
 /// with the collapsed [`RigPose`] and, per tier, an `AnimationPlayer` looping the loader-idle seed
 /// (the reference's load arm `0x70ebd0` → `0x7121a0(bone 0, animation id 0, linkFlag=1)`) and/or

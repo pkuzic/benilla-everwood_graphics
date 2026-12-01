@@ -299,6 +299,7 @@ pub(super) fn spawn_wmo_gameobject_props(
                 // Never diverted: every divert lane bakes world transforms.
                 None,
                 None,
+                None, // MONKEY (farres): a mover's props are always whole
             );
             commands.entity(entity).add_children(&ents);
             // The slot's component hook returns it to the table whoever despawns the prop.

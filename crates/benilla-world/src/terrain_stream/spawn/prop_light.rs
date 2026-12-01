@@ -15,6 +15,9 @@ pub(crate) struct WmoDoodadInst {
     pub(crate) groups: Arc<[u16]>,
     pub(crate) light: PropLight,
     pub(crate) spawned: bool,
+    /// MONKEY (farres, perf step 3 A1): spawned far-only; its near half is realised inside the
+    /// near ring (`spawn::far`). `None` for a whole spawn or a prop with no near half.
+    pub(crate) far: Option<super::far::FarDoodad>,
 }
 
 /// A WMO prop's lighting, its MOLR lights already in world space for the spawn-time fold.
