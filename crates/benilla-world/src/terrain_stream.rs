@@ -1176,9 +1176,13 @@ fn await_inner_tiles(world: &mut World) {
 /// The chain's one exclusive stop: the wait for the held inner tiles' reads, then the budgeted
 /// collider attach. One barrier, not two, since an exclusive system stalls everything the
 /// executor could run beside it.
-fn await_reads_and_attach(world: &mut World, colliders: &mut PendingColliders) {
+fn await_reads_and_attach(
+    world: &mut World,
+    colliders: &mut PendingColliders,
+    clock: Local<collider::DrainClock>,
+) {
     await_inner_tiles(world);
-    finish_colliders(world, colliders);
+    finish_colliders(world, colliders, clock);
 }
 
 /// Spawn loaded tiles, the held inner ones without a limit and the rest within the frame's

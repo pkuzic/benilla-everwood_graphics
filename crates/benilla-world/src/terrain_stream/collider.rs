@@ -1,7 +1,15 @@
-//! Static colliders for streamed geometry: parry's trimesh build runs on the async compute pool
+//! Static colliders for streamed geometry: parry's trimesh build runs on its own worker pool
 //! ([`build_collider_task`]) and [`finish_colliders`] attaches the results under a per-frame
 //! budget, since a streamed burst finishes together and each attach is main-thread work.
+//!
+//! MONKEY (colliderload): the builds used to queue on bevy's async compute pool (2
+//! threads on a 6-core PC) behind the static_gx region bakes, shore bakes, far
+//! silhouettes and skin composites of the same load, so the loading cover waited on a "colliders
+//! pending" tail that was mostly queue. They now have a pool of their own, idle except while
+//! geometry streams in; `WOW_COLLIDER_POOL=0` restores the shared pool.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use avian3d::prelude::{Collider, CollisionLayers, RigidBody};
@@ -10,11 +18,111 @@ use benilla_formats::CollisionMesh;
 use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 use bevy::tasks::futures_lite::future;
-use bevy::tasks::{block_on, AsyncComputeTaskPool, Task};
+use bevy::tasks::{block_on, AsyncComputeTaskPool, Task, TaskPool, TaskPoolBuilder};
 
 /// Wall clock per frame for attaching finished colliders (one costs ~0.004 ms plus ~1.8e-5 ms per
 /// triangle); the rest wait, and the streamer loads far enough ahead that none is reachable yet.
 const ATTACH_BUDGET: Duration = Duration::from_millis(2);
+
+/// [`ATTACH_BUDGET`] while the focus is unpaced (the loading cover or the settle hold is up):
+/// nothing behind the cover is worth a frame, and the cover waits on this queue.
+const ATTACH_BUDGET_UNPACED: Duration = Duration::from_millis(8);
+
+/// `WOW_COLLIDER_POOL=0` is the whole old path: builds on bevy's shared async compute pool and the
+/// 2 ms attach budget under the cover too, as before colliderload.
+fn own_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("WOW_COLLIDER_POOL").as_deref(), Ok("0")))
+}
+
+/// The collider build pool: `WOW_COLLIDER_THREADS` threads, default a third of the logical cores
+/// clamped to 2..=4. Its threads sleep between bursts.
+fn collider_pool() -> &'static TaskPool {
+    static POOL: OnceLock<TaskPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = std::env::var("WOW_COLLIDER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or((cores / 3).clamp(2, 4));
+        info!("colliders: own build pool, {threads} thread(s) ({cores} logical cores)");
+        TaskPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name("Collider Build".to_string())
+            .on_thread_spawn(|| {
+                crate::thread_qos::promote_current_thread(
+                    crate::thread_qos::QosClass::UserInitiated,
+                )
+            })
+            .build()
+    })
+}
+
+/// Build timings since the last drain report, in microseconds: the queue wait (spawn to start)
+/// and the build itself. Written from the build threads, read by [`finish_colliders`].
+struct BuildStats {
+    builds: AtomicU64,
+    wait_sum: AtomicU64,
+    wait_max: AtomicU64,
+    build_sum: AtomicU64,
+    build_max: AtomicU64,
+    tris_sum: AtomicU64,
+    tris_max: AtomicU64,
+}
+
+static BUILD_STATS: BuildStats = BuildStats {
+    builds: AtomicU64::new(0),
+    wait_sum: AtomicU64::new(0),
+    wait_max: AtomicU64::new(0),
+    build_sum: AtomicU64::new(0),
+    build_max: AtomicU64::new(0),
+    tris_sum: AtomicU64::new(0),
+    tris_max: AtomicU64::new(0),
+};
+
+impl BuildStats {
+    fn record(&self, wait: Duration, build: Duration, tris: usize) {
+        let (w, b, t) = (
+            wait.as_micros() as u64,
+            build.as_micros() as u64,
+            tris as u64,
+        );
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        self.wait_sum.fetch_add(w, Ordering::Relaxed);
+        self.wait_max.fetch_max(w, Ordering::Relaxed);
+        self.build_sum.fetch_add(b, Ordering::Relaxed);
+        self.build_max.fetch_max(b, Ordering::Relaxed);
+        self.tris_sum.fetch_add(t, Ordering::Relaxed);
+        self.tris_max.fetch_max(t, Ordering::Relaxed);
+    }
+
+    /// `[builds, wait_sum, wait_max, build_sum, build_max, tris_sum, tris_max]`, zeroed.
+    fn take(&self) -> [u64; 7] {
+        [
+            &self.builds,
+            &self.wait_sum,
+            &self.wait_max,
+            &self.build_sum,
+            &self.build_max,
+            &self.tris_sum,
+            &self.tris_max,
+        ]
+        .map(|a| a.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// A burst of collider work, from the first frame anything was pending to the frame the queue
+/// drained, for [`drain_report`].
+#[derive(Default)]
+pub(super) struct DrainClock {
+    since: Option<Instant>,
+    peak: usize,
+    peak_built: usize,
+    attached: u32,
+    unpaced: bool,
+    last_log: Option<Instant>,
+}
 
 /// A test's override of [`ATTACH_BUDGET`]; `Duration::ZERO` attaches exactly one per call.
 #[derive(Resource)]
@@ -34,6 +142,8 @@ pub struct PendingCollider {
     /// Insert `RigidBody::Static` too. `false` for a transport deck prop, whose bare collider
     /// rides the boat's kinematic body; a static one would stay at its spawn pose.
     static_body: bool,
+    /// When the build was queued, for the loading log's oldest-build age.
+    since: Instant,
 }
 
 impl PendingCollider {
@@ -44,6 +154,7 @@ impl PendingCollider {
             built: None,
             layers,
             static_body,
+            since: Instant::now(),
         }
     }
 
@@ -59,6 +170,7 @@ impl PendingCollider {
             built: Some(collider),
             layers,
             static_body,
+            since: Instant::now(),
         }
     }
 }
@@ -69,7 +181,12 @@ pub(super) type PendingColliders =
 
 /// Attaches off-thread-built colliders, at most [`ATTACH_BUDGET`] worth per frame. Exclusive, so
 /// the deadline can stop mid-burst where deferred commands would all apply in one block.
-pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) {
+pub(super) fn finish_colliders(
+    world: &mut World,
+    state: &mut PendingColliders,
+    mut clock: Local<DrainClock>,
+) {
+    let clock = &mut *clock;
     // Pass 1: poll every in-flight build; a completed task hands its shape to `built`. The ready
     // list is capped far above what a frame can attach (a cold zone load queues tens of
     // thousands); the rest stay queued for the next frame.
@@ -77,6 +194,8 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
     let t0 = Instant::now();
     let mut ready: Vec<Entity> = Vec::new();
     let mut pending = 0usize;
+    let mut built = 0usize;
+    let mut oldest: Option<Instant> = None;
     for (entity, mut pc) in state.get_mut(world).iter_mut() {
         pending += 1;
         if let Some(task) = pc.task.as_mut() {
@@ -85,10 +204,19 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
                 pc.built = Some(collider);
             }
         }
-        if pc.built.is_some() && ready.len() < READY_SCAN_CAP {
-            ready.push(entity);
+        if pc.built.is_some() {
+            built += 1;
+            if ready.len() < READY_SCAN_CAP {
+                ready.push(entity);
+            }
+        } else {
+            oldest = Some(oldest.map_or(pc.since, |o| o.min(pc.since)));
         }
     }
+    let unpaced = world
+        .get_resource::<crate::terrain_stream::ViewFocus>()
+        .is_some_and(|f| !f.paced);
+    drain_report(clock, pending, built, oldest, unpaced, t0);
     // The queue depth, unflushed welds included: the loading screen and the settle release wait
     // on it, so no body is released onto geometry without its collider. An overcount only delays.
     let weld_backlog = world
@@ -110,9 +238,14 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
 
     // Pass 2: attach. The deadline is checked after each attach, so an oversized one still lands.
     let mut attached = 0u32;
-    let budget = world
-        .get_resource::<AttachBudget>()
-        .map_or(ATTACH_BUDGET, |b| b.0);
+    let budget = world.get_resource::<AttachBudget>().map_or(
+        if unpaced && own_pool_enabled() {
+            ATTACH_BUDGET_UNPACED
+        } else {
+            ATTACH_BUDGET
+        },
+        |b| b.0,
+    );
     let deadline = Instant::now() + budget;
     for entity in ready {
         // The entity may have streamed out while its collider was building.
@@ -137,6 +270,7 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
             break;
         }
     }
+    clock.attached += attached;
     if let Some(mut activity) = world.get_resource_mut::<crate::terrain_stream::StreamActivity>() {
         activity.colliders_attached += attached;
         activity.collider_ms += t0.elapsed().as_secs_f32() * 1000.0;
@@ -146,6 +280,82 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
         if let Some(mut epoch) = world.get_resource_mut::<crate::collision::ColliderEpoch>() {
             epoch.bump();
         }
+    }
+}
+
+/// The collider queue's log: every 2 s while the focus is unpaced and builds are pending (in flight
+/// vs built and waiting, the oldest build's age), and one line when a burst that peaked at 32+
+/// drains, with the pool's queue wait and build times, so a slow tail names its cause.
+fn drain_report(
+    clock: &mut DrainClock,
+    pending: usize,
+    built: usize,
+    oldest: Option<Instant>,
+    unpaced: bool,
+    now: Instant,
+) {
+    if pending == 0 {
+        let Some(since) = clock.since.take() else {
+            return;
+        };
+        let [n, ws, wm, bs, bm, ts, tm] = BUILD_STATS.take();
+        if clock.peak >= 32 {
+            let avg = |sum: u64| {
+                if n == 0 {
+                    0.0
+                } else {
+                    sum as f64 / n as f64
+                }
+            };
+            info!(
+                "colliders: drained in {:.1}s ({}) - peak {} pending ({} built awaiting attach), \
+                 {} attached; {} builds: queue wait avg {:.1} / max {:.1} ms, build avg {:.1} / \
+                 max {:.1} ms, tris avg {:.0} / max {}; pool {}",
+                now.duration_since(since).as_secs_f32(),
+                if clock.unpaced {
+                    "loading"
+                } else {
+                    "streaming"
+                },
+                clock.peak,
+                clock.peak_built,
+                clock.attached,
+                n,
+                avg(ws) / 1000.0,
+                wm as f64 / 1000.0,
+                avg(bs) / 1000.0,
+                bm as f64 / 1000.0,
+                avg(ts),
+                tm,
+                if own_pool_enabled() {
+                    "own"
+                } else {
+                    "async-compute"
+                },
+            );
+        }
+        *clock = DrainClock::default();
+        return;
+    }
+    clock.since.get_or_insert(now);
+    clock.peak = clock.peak.max(pending);
+    clock.peak_built = clock.peak_built.max(built);
+    clock.unpaced |= unpaced;
+    if unpaced
+        && clock
+            .last_log
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+    {
+        clock.last_log = Some(now);
+        info!(
+            "colliders: {} pending - {} building, {} built awaiting attach, oldest build {:.1}s, \
+             {} built since the burst began",
+            pending,
+            pending - built,
+            built,
+            oldest.map_or(0.0, |o| now.duration_since(o).as_secs_f32()),
+            BUILD_STATS.builds.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -322,9 +532,22 @@ pub(super) fn impassable_wall_data(
     (!tris.is_empty()).then_some((verts, tris))
 }
 
-/// Builds a static trimesh [`Collider`] on the async compute pool, for [`finish_colliders`].
+/// Builds a static trimesh [`Collider`] on the collider pool (the async compute pool under
+/// `WOW_COLLIDER_POOL=0`), for [`finish_colliders`].
 pub fn build_collider_task(verts: Vec<Vec3>, tris: Vec<[u32; 3]>) -> Task<Collider> {
-    AsyncComputeTaskPool::get().spawn(async move { Collider::trimesh(verts, tris) })
+    let queued = Instant::now();
+    let job = async move {
+        let start = Instant::now();
+        let n = tris.len();
+        let collider = Collider::trimesh(verts, tris);
+        BUILD_STATS.record(start - queued, start.elapsed(), n);
+        collider
+    };
+    if own_pool_enabled() {
+        collider_pool().spawn(job)
+    } else {
+        AsyncComputeTaskPool::get().spawn(job)
+    }
 }
 
 #[cfg(test)]
