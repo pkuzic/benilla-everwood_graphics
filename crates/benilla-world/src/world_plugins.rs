@@ -172,6 +172,8 @@ impl Plugin for WorldFoundation {
         {
             app.insert_resource(bevy::time::Time::<bevy::time::Fixed>::from_hz(hz));
         }
+        // MONKEY (perf 1113): cap the fixed loop's catch-up (`fixed_step_cap`).
+        fixed_step_cap::plugin(app);
         // Static transform tracking always on: movers are 1–3% of the world, so the adaptive
         // check's two full scans a frame could only ever conclude "track".
         app.insert_resource(bevy::transform::systems::StaticTransformOptimizations::enabled());
@@ -198,5 +200,221 @@ impl Plugin for WorldFoundation {
         if std::env::var_os("WOW_INDIRECT").is_none() {
             app.register_required_components::<bevy::camera::Camera, bevy::render::view::NoIndirectDrawing>();
         }
+    }
+}
+
+/// MONKEY (perf 1113): at most [`MAX_STEPS`](fixed_step_cap::MAX_STEPS) fixed steps per frame.
+///
+/// Bevy runs as many `FixedMain` passes as the frame's delta owes (64 Hz by default), so a 45 ms
+/// frame runs avian three times, which makes the next frame slower still. Nothing here needs the
+/// catch-up: the only `Fixed*` work is avian's collider/BVH refresh (no dynamic bodies, no
+/// solver: see `WorldPlugins`), and movers write `Position` in `Update`, so a second pass in one
+/// frame re-indexes the same poses. Frames up to two steps long (~31 ms) are unchanged.
+///
+/// The excess is dropped from the inside: the cap-th pass of a frame (`FixedFirst`) discards the
+/// overstep's whole steps and keeps its fraction, so `overstep_fraction` stays continuous.
+/// `WOW_PHYS_MAX_STEPS=<n>` (0 = uncapped) is the measurement lever.
+pub(crate) mod fixed_step_cap {
+    use std::time::Duration;
+
+    use bevy::app::{RunFixedMainLoop, RunFixedMainLoopSystems};
+    use bevy::prelude::*;
+
+    /// The default cap: two passes absorb a 60 Hz frame against the 64 Hz loop with room to spare.
+    pub(crate) const MAX_STEPS: u32 = 2;
+
+    #[derive(Resource, Debug, Clone, Copy)]
+    pub(crate) struct FixedStepCap {
+        /// Passes allowed per frame; 0 is uncapped.
+        pub(crate) max: u32,
+        /// Passes run so far this frame.
+        ran: u32,
+    }
+
+    impl FixedStepCap {
+        pub(crate) fn new(max: u32) -> Self {
+            Self { max, ran: 0 }
+        }
+    }
+
+    pub(crate) fn plugin(app: &mut App) {
+        let max = std::env::var("WOW_PHYS_MAX_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(MAX_STEPS);
+        app.insert_resource(FixedStepCap::new(max))
+            .add_systems(
+                RunFixedMainLoop,
+                reset_count.in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+            )
+            .add_systems(FixedFirst, cap_overstep);
+    }
+
+    fn reset_count(mut cap: ResMut<FixedStepCap>) {
+        cap.ran = 0;
+    }
+
+    /// The whole steps of `overstep`, which [`cap_overstep`] discards once the cap is reached; the
+    /// sub-step fraction stays.
+    pub(crate) fn excess(overstep: Duration, timestep: Duration) -> Duration {
+        let ts = timestep.as_nanos();
+        if ts == 0 {
+            return Duration::ZERO;
+        }
+        let keep = overstep.as_nanos() % ts;
+        overstep - Duration::from_nanos(keep as u64)
+    }
+
+    fn cap_overstep(mut cap: ResMut<FixedStepCap>, mut fixed: ResMut<Time<Fixed>>) {
+        cap.ran += 1;
+        if cap.max == 0 || cap.ran < cap.max {
+            return;
+        }
+        let drop = excess(fixed.overstep(), fixed.timestep());
+        if !drop.is_zero() {
+            fixed.discard_overstep(drop);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// MONKEY (perf 1113): a 100 ms frame runs two fixed passes, not six; 16 and 30 ms frames are
+    /// untouched; the sub-step fraction carries over; 0 is uncapped.
+    #[test]
+    fn fixed_steps_per_frame_are_capped() {
+        use std::time::Duration;
+
+        #[derive(Resource, Default)]
+        struct Passes(u32);
+
+        fn run_frame(app: &mut App, ms: u64) -> u32 {
+            app.world_mut().resource_mut::<Passes>().0 = 0;
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::from_millis(ms),
+            ));
+            app.update();
+            app.world().resource::<Passes>().0
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Passes>()
+            .add_systems(FixedUpdate, |mut p: ResMut<Passes>| p.0 += 1);
+        fixed_step_cap::plugin(&mut app);
+        app.insert_resource(fixed_step_cap::FixedStepCap::new(2));
+        run_frame(&mut app, 0);
+        run_frame(&mut app, 0);
+        let ts = app.world().resource::<Time<Fixed>>().timestep();
+        assert_eq!(ts, Duration::from_micros(15_625), "bevy's 64 Hz default");
+
+        assert_eq!(run_frame(&mut app, 100), 2, "a slow frame is capped at two passes");
+        let over = app.world().resource::<Time<Fixed>>().overstep();
+        assert!(over < ts, "only the sub-step fraction is kept: {over:?}");
+
+        let mut total = 0;
+        for _ in 0..64 {
+            let n = run_frame(&mut app, 16);
+            assert!(n <= 2, "a 16 ms frame owes one pass, two on a phase wrap");
+            total += n;
+        }
+        assert!((64..=66).contains(&total), "16 ms x 64 is about 65 passes, got {total}");
+
+        let n = run_frame(&mut app, 30);
+        assert!((1..=2).contains(&n), "a 30 ms frame is not capped: {n}");
+
+        app.insert_resource(fixed_step_cap::FixedStepCap::new(0));
+        assert!(run_frame(&mut app, 100) >= 6, "0 is bevy's own catch-up");
+    }
+
+    #[test]
+    fn excess_keeps_the_fraction() {
+        use std::time::Duration;
+        let ts = Duration::from_micros(15_625);
+        assert_eq!(fixed_step_cap::excess(Duration::from_micros(5_000), ts), Duration::ZERO);
+        assert_eq!(
+            fixed_step_cap::excess(Duration::from_micros(40_000), ts),
+            Duration::from_micros(31_250)
+        );
+    }
+
+    fn ray_hit(app: &mut App, x: f32) -> Option<Entity> {
+        app.world_mut()
+            .run_system_once(move |spatial: SpatialQuery| {
+                spatial
+                    .cast_ray(
+                        Vec3::new(x, 5.0, 0.0),
+                        Dir3::NEG_Y,
+                        10.0,
+                        true,
+                        &SpatialQueryFilter::default(),
+                    )
+                    .map(|hit| hit.entity)
+            })
+            .expect("ray query system")
+    }
+
+    #[test]
+    fn synchronous_query_trees_track_streaming_and_movers_without_contact_pairs() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .add_plugins(
+            PhysicsPlugins::new(PostUpdate)
+                .build()
+                .disable::<BvhBroadPhasePlugin>(),
+        )
+        .insert_resource(monkey_query_tree_optimization());
+        app.init_asset::<Mesh>();
+        app.finish();
+        app.cleanup();
+
+        let floor = app
+            .world_mut()
+            .spawn((
+                RigidBody::Static,
+                Collider::cuboid(2.0, 1.0, 2.0),
+                Transform::default(),
+            ))
+            .id();
+        let mover = app
+            .world_mut()
+            .spawn((
+                RigidBody::Kinematic,
+                Collider::cuboid(2.0, 1.0, 2.0),
+                Transform::from_xyz(0.0, 0.75, 0.0),
+            ))
+            .id();
+        app.update();
+        app.update();
+        assert_eq!(ray_hit(&mut app, 0.0), Some(mover));
+        assert_eq!(
+            app.world().resource::<ContactGraph>().active_pairs().len(),
+            0
+        );
+
+        // Transports write Position directly. The next step must expose the new location and
+        // retire the old one while preserving the static floor's query visibility.
+        app.world_mut()
+            .entity_mut(mover)
+            .insert(Position(Vec3::new(4.0, 0.75, 0.0)));
+        app.update();
+        assert_eq!(ray_hit(&mut app, 0.0), Some(floor));
+        assert_eq!(ray_hit(&mut app, 4.0), Some(mover));
+
+        app.world_mut().despawn(mover);
+        app.update();
+        assert_eq!(ray_hit(&mut app, 4.0), None);
+        assert_eq!(ray_hit(&mut app, 0.0), Some(floor));
+        app.world_mut().despawn(floor);
+        app.update();
+        assert_eq!(ray_hit(&mut app, 0.0), None);
     }
 }
