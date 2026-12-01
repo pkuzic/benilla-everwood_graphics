@@ -344,6 +344,32 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
             "executor: PostUpdate -> single-threaded (the default; WOW_MT_POSTUPDATE=1 for MT)"
         );
     }
+    // MONKEY (perf 1115): the rest of the main frame and the fixed loop too. A trace of the crowd scene put
+    // most of First / PreUpdate / StateTransition / Last and the Fixed* schedules in the schedules' own
+    // self time (multi-threaded dispatch of many tiny systems, gizmo contexts per fixed step) with their
+    // systems under a millisecond together — the same overhead Update/PostUpdate/Extract shed above.
+    // `WOW_MT_SCHEDULES=1` restores the multi-threaded executor for all of them.
+    if std::env::var_os("WOW_MT_SCHEDULES").is_none() {
+        fn single(app: &mut App, label: impl bevy::ecs::schedule::ScheduleLabel) {
+            app.edit_schedule(label, |s| {
+                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+            });
+        }
+        single(&mut app, First);
+        single(&mut app, PreUpdate);
+        single(&mut app, StateTransition);
+        single(&mut app, Last);
+        single(&mut app, SpawnScene);
+        single(&mut app, FixedFirst);
+        single(&mut app, FixedPreUpdate);
+        single(&mut app, FixedUpdate);
+        single(&mut app, FixedPostUpdate);
+        single(&mut app, FixedLast);
+        println!(
+            "executor: First/PreUpdate/StateTransition/Last/SpawnScene/Fixed* -> single-threaded \
+             (the default; WOW_MT_SCHEDULES=1 for MT)"
+        );
+    }
     // The build banner ships in every build: which build produced a log is the first thing a report
     // from another machine must establish.
     app.add_systems(Startup, benilla_world::build_id::banner);
