@@ -38,6 +38,7 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
                     bevy::tasks::available_parallelism(),
                     std::env::var("WOW_THREADS").ok().as_deref(),
                     std::env::var("WOW_COMPUTE_THREADS").ok().as_deref(),
+                    std::env::var("WOW_ASYNC_COMPUTE_THREADS").ok().as_deref(),
                 );
                 // `min == max` pins each pool to exactly the computed size (the policy's own
                 // clamp), so Bevy's percent/remaining arithmetic cannot shrink compute.
@@ -118,7 +119,12 @@ impl PoolSizes {
     /// may total slightly more than `logical`; IO threads sleep most of the time.
     /// `wow_threads == Some("1")` serialises the frame's systems (diagnostic); `wow_compute`
     /// (`WOW_COMPUTE_THREADS=N`, N >= 1) overrides the compute size for A/B tests.
-    pub fn resolve(logical: usize, wow_threads: Option<&str>, wow_compute: Option<&str>) -> Self {
+    pub fn resolve(
+        logical: usize,
+        wow_threads: Option<&str>,
+        wow_compute: Option<&str>,
+        wow_async_compute: Option<&str>,
+    ) -> Self {
         let logical = logical.max(1);
         let mut compute = logical.saturating_sub(2).max(2);
         if let Some(n) = wow_compute.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1) {
@@ -127,9 +133,17 @@ impl PoolSizes {
         if wow_threads == Some("1") {
             compute = 1;
         }
+        // MONKEY (perf P6): async compute also runs bevy's pipeline (shader)
+        // compiles, the long pole of a cold launch (60-120 s on a 1-thread pool at 6 cores).
+        // Half the cores, 2..=4; bakes are bursty so the extra threads idle in play.
+        // `WOW_ASYNC_COMPUTE_THREADS=N` (N >= 1) overrides.
+        let mut async_compute = (logical / 2).clamp(2, 4);
+        if let Some(n) = wow_async_compute.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1) {
+            async_compute = n;
+        }
         PoolSizes {
             io: (logical / 2).clamp(2, 6),
-            async_compute: (logical / 4).clamp(1, 2),
+            async_compute,
             compute,
         }
     }
@@ -142,8 +156,8 @@ mod pool_size_tests {
     #[test]
     fn sizes_over_core_counts() {
         // (cores, io, async_compute, compute)
-        for (c, io, ac, comp) in [(2, 2, 1, 2), (4, 2, 1, 2), (6, 3, 1, 4), (8, 4, 2, 6), (12, 6, 2, 10), (16, 6, 2, 14)] {
-            let s = PoolSizes::resolve(c, None, None);
+        for (c, io, ac, comp) in [(2, 2, 2, 2), (4, 2, 2, 2), (6, 3, 3, 4), (8, 4, 4, 6), (12, 6, 4, 10), (16, 6, 4, 14)] {
+            let s = PoolSizes::resolve(c, None, None, None);
             assert_eq!((s.io, s.async_compute, s.compute), (io, ac, comp), "cores {c}");
             assert!(s.compute >= 2);
         }
@@ -151,10 +165,20 @@ mod pool_size_tests {
 
     #[test]
     fn overrides() {
-        assert_eq!(PoolSizes::resolve(6, None, Some("3")).compute, 3);
-        assert_eq!(PoolSizes::resolve(6, None, Some("0")).compute, 4);
-        assert_eq!(PoolSizes::resolve(6, None, Some("x")).compute, 4);
-        assert_eq!(PoolSizes::resolve(6, Some("1"), Some("5")).compute, 1);
+        assert_eq!(PoolSizes::resolve(6, None, Some("3"), None).compute, 3);
+        assert_eq!(PoolSizes::resolve(6, None, Some("0"), None).compute, 4);
+        assert_eq!(PoolSizes::resolve(6, None, Some("x"), None).compute, 4);
+        assert_eq!(PoolSizes::resolve(6, Some("1"), Some("5"), None).compute, 1);
+    }
+
+    #[test]
+    fn async_compute_override() {
+        let ac = |v| PoolSizes::resolve(6, None, None, v).async_compute;
+        assert_eq!(ac(None), 3);
+        assert_eq!(ac(Some("1")), 1);
+        assert_eq!(ac(Some(" 6 ")), 6);
+        assert_eq!(ac(Some("0")), 3);
+        assert_eq!(ac(Some("x")), 3);
     }
 }
 

@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # The dev/player seam: `cargo build -p benilla --no-default-features` is the player build.
-default = ["dev"]
+default = ["dev", "mimalloc"]
 dev = ["benilla-app/dev"]
 # Profiling switches, forwarded so `cargo run -p benilla --features tracy` works.
 tracy = ["benilla-app/tracy"]
@@ -18,7 +18,15 @@ trace_chrome = ["benilla-app/trace_chrome"]
 # Forwards to benilla-app's `bevy_dynamic_linking`, which enables bevy/dynamic_linking.
 bevy_dynamic_linking = ["benilla-app/bevy_dynamic_linking"]
 
+# MONKEY (perf P6): mimalloc (MIT) as the global allocator of release-like builds.
+# Build the A/B pair with `cargo build --profile play -p benilla` (on) and
+# `cargo build --profile play -p benilla --no-default-features --features dev` (off; same
+# set minus mimalloc). Debug-assertions builds (dev profile) never use it: benilla-app installs
+# its assert_no_alloc tripwire there.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
+mimalloc = { version = "0.1", optional = true, default-features = false }
 # `default-features = false`, or `--no-default-features` here still builds benilla-app with `dev`.
 benilla-app = { path = "../benilla-app", default-features = false }
 
