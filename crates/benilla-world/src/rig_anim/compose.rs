@@ -68,9 +68,26 @@ fn rig_worlds(
     root_g: GlobalTransform,
     cam: Option<(Vec3, Vec3, Vec3)>,
 ) -> (Vec<GlobalTransform>, Vec<bool>) {
+    let mut worlds = Vec::new();
+    let mut touched = Vec::new();
+    rig_worlds_into(rig, root_g, cam, &mut worlds, &mut touched);
+    (worlds, touched)
+}
+
+/// [`rig_worlds`] into caller-owned buffers, cleared first. MONKEY (perf P1): the
+/// per-frame world pass reuses one pair across every rig instead of two allocations per rig.
+fn rig_worlds_into(
+    rig: &RigPose,
+    root_g: GlobalTransform,
+    cam: Option<(Vec3, Vec3, Vec3)>,
+    worlds: &mut Vec<GlobalTransform>,
+    touched: &mut Vec<bool>,
+) {
     let n = rig.locals.len();
-    let mut worlds = Vec::with_capacity(n);
-    let mut touched = vec![false; n];
+    worlds.clear();
+    worlds.reserve(n);
+    touched.clear();
+    touched.resize(n, false);
     for i in 0..n {
         let parent = usize::try_from(rig.parents[i]).ok().filter(|&p| p < i);
         let parent_world = match parent {
@@ -104,7 +121,6 @@ fn rig_worlds(
         }
         worlds.push(g);
     }
-    (worlds, touched)
 }
 
 /// Seed a rig's rows from its composed pose when the doodad lane claims its slot mid-frame, as
@@ -147,6 +163,11 @@ pub fn finalize_rig_worlds(
     frames: Query<&RigFrame>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut palettes: ResMut<RigPalettes>,
+    // MONKEY (perf P1): scratch kept across frames (refresh list, per-rig world and
+    // touched buffers, the billboard-host set) so the steady state allocates nothing.
+    mut refresh: Local<Vec<Entity>>,
+    mut scratch: Local<(Vec<GlobalTransform>, Vec<bool>)>,
+    mut fx_roots: Local<bevy::platform::collections::HashSet<Entity>>,
 ) {
     let cam_basis = cam
         .single()
@@ -154,27 +175,31 @@ pub fn finalize_rig_worlds(
         .map(|t| (*t.forward(), *t.right(), *t.up()));
     // Refresh a rig that is pose-dirty, whose model frame moved or that billboards, never a parked
     // one: its rows go stale on purpose, and the wake re-raises `pose_dirty` before this runs.
-    let refresh: Vec<Entity> = {
+    refresh.clear();
+    {
         let roots_changed = worlds_params.p0();
-        rigs.iter()
-            .filter(|(_, rig, _, parked, _, held)| {
-                !parked
-                    && !held
-                    && (rig.pose_dirty
-                        || roots_changed.contains(rig.joints_root)
-                        || rig.has_billboard)
-            })
-            .map(|(holder, ..)| holder)
-            .collect()
-    };
+        refresh.extend(
+            rigs.iter()
+                .filter(|(_, rig, _, parked, _, held)| {
+                    !parked
+                        && !held
+                        && (rig.pose_dirty
+                            || roots_changed.contains(rig.joints_root)
+                            || rig.has_billboard)
+                })
+                .map(|(holder, ..)| holder),
+        );
+    }
     if refresh.is_empty() {
         return;
     }
     let cost_t0 = crate::rig_palette::rig_cost_enabled().then(std::time::Instant::now);
     let mut globals = worlds_params.p1();
     // As in the entity pass, the re-walk does not enter a nested rig with its own billboard output.
-    let fx_roots: bevy::platform::collections::HashSet<Entity> =
-        hosts.iter().map(|r| r.root()).collect();
+    // MONKEY (perf P1): built on first need (only a rig with special bones or a moved seat walks
+    // anchors), not for every refreshed frame.
+    let mut fx_built = false;
+    let (worlds, touched) = &mut *scratch;
     let mut cascade: Vec<Entity> = Vec::new();
     let mut finalize =
         |rig: &mut RigPose,
@@ -193,14 +218,19 @@ pub fn finalize_rig_worlds(
             // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
             let origin = crate::rig_palette::rebase_origin(root_g.translation());
             let root_rel = crate::rig_palette::rebase_global(root_g, origin);
-            let (worlds, touched) = rig_worlds(rig, root_rel, cam_basis);
+            rig_worlds_into(rig, root_rel, cam_basis, worlds, touched);
             if let Some(skin) = skin {
                 if let Some(ibp) = ibps.get(&skin.ibp) {
-                    palettes.write_rig_worlds(skin, &worlds, ibp, origin);
+                    palettes.write_rig_worlds(skin, worlds, ibp, origin);
                 }
             }
             if !rig.has_special && !root_moved {
                 return;
+            }
+            if !fx_built {
+                fx_roots.clear();
+                fx_roots.extend(hosts.iter().map(|r| r.root()));
+                fx_built = true;
             }
             // Re-seat the anchors in replaced subtrees, or every anchor when a rider's seat moved
             // after propagation, and re-compose their rigid children.
@@ -239,7 +269,7 @@ pub fn finalize_rig_worlds(
                 }
             }
         };
-    for &holder in &refresh {
+    for &holder in refresh.iter() {
         let Ok((_, rig, skin, _, rider, _)) = rigs.get_mut(holder) else {
             continue;
         };
