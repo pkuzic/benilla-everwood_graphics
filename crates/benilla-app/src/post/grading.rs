@@ -470,7 +470,7 @@ struct GradePipeline {
 }
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct GradeLabel;
+pub(super) struct GradeLabel; // GFX (forever): the soft glow orders itself before the grade
 
 fn init_pipeline(
     mut commands: Commands,

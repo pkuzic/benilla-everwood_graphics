@@ -80,7 +80,14 @@ fn bridge(
     ground_relief: Option<ResMut<benilla_world::terrain_stream::GroundRelief>>,
     // MONKEY (model relief): the WMO + doodad relief mode + depth (Option: absent in headless tests).
     model_relief: Option<ResMut<benilla_world::model_render::ModelRelief>>,
+    // GFX (forever): the translucency switch (Option: absent in headless tests).
+    translucency: Option<ResMut<benilla_world::lighting::Translucency>>,
 ) {
+    if let Some(mut translucency) = translucency {
+        if translucency.0 != video.translucency {
+            translucency.0 = video.translucency;
+        }
+    }
     if let Some(mut model_relief) = model_relief {
         let want = benilla_world::model_render::ModelRelief {
             mode: video.model_relief,

@@ -851,6 +851,8 @@ fn pack_monkey_frame(
     fire_gain: Res<FireLightGain>,
     spell_gain: Res<SpellLightGain>,
     lava_gain: Option<Res<super::LavaLightGain>>,
+    // GFX (forever): the translucency switch rides misc.x's fraction too (bit 0.25).
+    translucency: Option<Res<super::Translucency>>,
     mut data: ResMut<WowLightData>,
 ) {
     let night = 1.0 - sun_shadow_strength(light.celestial_dir.y);
@@ -860,10 +862,19 @@ fn pack_monkey_frame(
     if fire_gain.0 > 0.0 || spell_gain.0 > 0.0 || lava_gain.is_some_and(|gain| gain.0 > 0.0) {
         packed[7][0] += 0.5;
     }
+    // GFX (forever): `misc.x` = bender count + 0.5 (exterior gate) + 0.25 (translucency). The
+    // shaders test the gate as `fract(x) >= 0.5` and translucency as `fract(2x) >= 0.5`; off adds
+    // nothing, so the frame bits are the old ones.
+    if translucency.is_some_and(|t| t.0) {
+        packed[7][0] += TRANSLUCENCY_LANE_BIT;
+    }
     if data.0.monkey != packed {
         data.0.monkey = packed;
     }
 }
+
+/// GFX (forever): the translucency flag's share of `misc.x`'s fraction (the exterior gate is 0.5).
+pub const TRANSLUCENCY_LANE_BIT: f32 = 0.25;
 
 /// Pack the resolved [`WowLighting`] (+ the global fog-disable toggle and the view farclip) into the
 /// std430 blob. The `.w` lanes carry the faithful invariants the shaders expect (Mod2x 1.0, clamp on,

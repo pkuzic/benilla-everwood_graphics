@@ -143,3 +143,9 @@ mod tests {
         assert_eq!(prev, 0.0);
     }
 }
+
+/// GFX (forever): cvar `translucency` — thin exterior leaves / sails / cloth pass the sun when it
+/// is behind them (`wow_model.wgsl`, `static_gx.wgsl`). Packed as `misc.x`'s 0.25 fraction bit by
+/// `global_light::pack_monkey_frame`; false (the default) leaves every frame bit as before.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Translucency(pub bool);

@@ -386,6 +386,8 @@ fn enclosed_day_floor(record_w: u32) -> vec3<f32> {
 
 // Vanilla cutout ref (224/255) — wow_model.wgsl's VANILLA_ALPHA_KEY.
 const VANILLA_ALPHA_KEY: f32 = 0.8784314;
+// GFX (forever): wow_model.wgsl's TRANSLUCENCY_GAIN (keep in sync).
+const GX_TRANSLUCENCY_GAIN: f32 = 0.9;
 
 // MONKEY (torch shadows Phase 1): group 3 — the interior torch depth map + the ≤16-entry fixture
 // table. Declared (and sampled) ONLY under TORCH_SHADOWS, which the static_gx pipeline always sets;
@@ -2788,6 +2790,25 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         }
         rgb = min(rgb + spec_add, vec3<f32>(1.0));
     }
+    // GFX (forever): translucency (cvar `translucency`, `misc.x` fraction bit 0.25) — wow_model.wgsl's
+    // lane on the statics: alpha-tested EXTERIOR doodad batches (leaf cards, grass, sails), never a
+    // WMO surface. Off, nothing here runs.
+#ifdef GX_CUTOUT
+    if (fract(wow_light.monkey.misc.x * 2.0) >= 0.5
+        && (in.word & (WORD_WMO | WORD_INTERIOR | WORD_UNLIT)) == 0u
+        && wow_light.light_sun.w > 0.5) {
+        let sun_w = shadow_hook::sun_shadow_w(wow_light.fog_params.z);
+        if (sun_w > 0.0) {
+            let L_t = -normalize(wow_light.light_sun.xyz);
+            let V = normalize(view.world_position.xyz - in.world_position.xyz);
+            let n_seen = select(-n_lit, n_lit, dot(n_lit, V) >= 0.0);
+            let behind = max(-dot(n_seen, L_t), 0.0);
+            let lobe = pow(max(dot(-V, L_t), 0.0), 4.0);
+            let trans = GX_TRANSLUCENCY_GAIN * lobe * (0.3 + 0.7 * behind) * world_shadow * sun_w;
+            rgb = rgb + base.rgb * wow_light.light_diffuse.rgb * trans;
+        }
+    }
+#endif
     // Planar eye-Z fog; other fog modes belong to blends never admitted here. The interior triple
     // keys on the per-frame record bit, not `WORD_INTERIOR`: the client sets it per group under
     // `[0xca7f00]` (`0x6b5190` for surfaces, `0x6b62e0` for the group's doodads).

@@ -4,6 +4,7 @@ mod bloom;
 // MONKEY (visualfix): crate-visible for `rendered_minute` (volumetric fog).
 pub(crate) mod grading;
 mod snow_overlay; // MONKEY (blizzard)
+mod soft_glow; // GFX (forever)
 mod sun_shafts;
 
 pub(crate) struct PostPlugin;
@@ -14,5 +15,6 @@ impl bevy::prelude::Plugin for PostPlugin {
         app.add_plugins(grading::GradingPlugin);
         app.add_plugins(sun_shafts::SunShaftsPlugin);
         app.add_plugins(snow_overlay::SnowOverlayPlugin); // MONKEY (blizzard)
+        app.add_plugins(soft_glow::SoftGlowPlugin); // GFX (forever)
     }
 }

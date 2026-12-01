@@ -759,6 +759,18 @@ pub(crate) const REGISTERED: &[Registered] = &[
     ),
     // MONKEY (post): tier 0 leaves every emissive site and the frame byte-identical.
     ours("bloom", "2", "benilla's own: HDR emissive bloom, 0 Off / 1 Low / 2 High"),
+    // GFX (forever): the wide soft glow (post/soft_glow.rs); Off = no pass, byte-identical.
+    ours(
+        "softGlow",
+        "0",
+        "benilla's own: wide soft glow round the sun, bright sky, lit sails and lanterns (WoW Forever style), 0 Off / 1 Low / 2 High",
+    ),
+    // GFX (forever): sun through thin leaves / sails (wow_model + static_gx); Off = byte-identical.
+    ours(
+        "translucency",
+        "0",
+        "benilla's own: thin leaves, sails and cloth glow when the sun is behind them, 0 Off / 1 On",
+    ),
     ours("sunShafts", "1", "benilla's own: depth-occluded screen-space sun shafts"),
     ours("colorGrading", "1", "benilla's own: zone and day/night 32-cube colour grade"),
     // MONKEY (cine grade): warm filmic grade after the zone LUT; env WOW_CINE_GRADE overrides.
@@ -793,6 +805,13 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "fogModel",
         "0",
         "benilla's own: distance fog, 0 Classic (1.12 linear) / 1 Modern (soft, sun-coloured horizon)",
+    ),
+    // GFX (forever): aerial perspective + sun in-scatter on top of the Modern fog (fog_hook.wgsl).
+    // Default 0 (Modern exactly as before; Classic fog is never touched); the presets set it.
+    ours(
+        "atmosphere",
+        "0",
+        "benilla's own: WoW Forever style atmosphere on top of Modern fog — distance haze and a sun glow through it, 0 Off / 1 On / 2 Strong",
     ),
     // MONKEY (perf P1): the size-scaled distance fade of doodads above 7 yd radius (big trees,
     // rocks, tents): 0 = the reference (they draw to the far clip), else a scale on the 60 yd per

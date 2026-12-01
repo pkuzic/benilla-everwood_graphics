@@ -56,6 +56,8 @@ pub(crate) struct CvarCallbacks<'w> {
     foliage_wind_strength: Option<ResMut<'w, benilla_world::wind::FoliageWindStrength>>,
     fog_model: Option<ResMut<'w, benilla_world::lighting::FogModelSetting>>,
     rain_surfaces: Option<ResMut<'w, benilla_world::weather::RainSurfaces>>,
+    // GFX (forever): `atmosphere`.
+    atmosphere: Option<ResMut<'w, benilla_world::lighting::AtmosphereSetting>>,
     zone_override: Option<Res<'w, crate::zone_skybox::ZoneSkyboxOverride>>,
     zone_skyboxes: Option<ResMut<'w, benilla_world::skybox::ZoneSkyboxes>>,
 }
@@ -166,6 +168,10 @@ impl CvarCallbacks<'_> {
                 d.reborrow(),
                 e.reborrow(),
             );
+        }
+        // GFX (forever): the WoW Forever look rows.
+        if let Some(k) = self.atmosphere.as_mut() {
+            crate::monkey_gfx::on_cvar_forever(ev, k.reborrow());
         }
         // MONKEY (perf P1): the long-view cull rows.
         crate::monkey_gfx::on_cvar_perf(ev);

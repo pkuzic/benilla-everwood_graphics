@@ -74,6 +74,64 @@ impl FogModelSetting {
     }
 }
 
+/// GFX (forever atmosphere): cvar `atmosphere` — 0 Off (exactly the Modern fog as before), 1 On,
+/// 2 Strong. Only acts while the Modern fog is on (Classic stays the 1.12 law, byte-identical).
+/// On: a distance haze (aerial perspective) over the whole scene, a Mie-like forward-scatter glow
+/// toward the sun in that haze and in the sky, and a stronger sun-fog lobe — the WoW Forever
+/// sunset look. ALU only (no pass, no fetch). `WOW_ATMOSPHERE=0|1|2` overrides it for a session.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtmosphereSetting(pub u8);
+
+impl Default for AtmosphereSetting {
+    fn default() -> Self {
+        Self::initial()
+    }
+}
+
+impl AtmosphereSetting {
+    /// Apply a cvar write; `WOW_ATMOSPHERE`, when set, wins for the session.
+    pub fn set_from_cvar(&mut self, v: f32) {
+        let want = atmos_env_override().unwrap_or(v.clamp(0.0, 2.0).round() as u8);
+        if self.0 != want {
+            self.0 = want;
+        }
+    }
+
+    /// The boot value: the env override, else Off until the cvar lands.
+    pub fn initial() -> Self {
+        Self(atmos_env_override().unwrap_or(0))
+    }
+}
+
+fn atmos_env_override() -> Option<u8> {
+    static ENV: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("WOW_ATMOSPHERE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map(|v| v.min(2))
+    })
+}
+
+/// GFX (forever atmosphere): the sun-fog lobe while `atmosphere` is on — strength floor, the
+/// cosine it starts at (wider than the derived 0.4), and how far its colour leans to the sun.
+const ATMOS_SUN_FOG_STRENGTH: [f32; 2] = [0.55, 0.75];
+const ATMOS_SUN_FOG_ANGLE: f32 = 0.0;
+const ATMOS_SUN_FOG_LEAN: f32 = 0.75;
+
+/// GFX (forever atmosphere): the band as `atmosphere` reshapes it. Tier 0 returns `band` as is.
+pub fn atmosphere_band(band: &FogBand, l: &WowLighting, tier: u8) -> FogBand {
+    if tier == 0 {
+        return *band;
+    }
+    let i = usize::from(tier.min(2)) - 1;
+    let mut b = *band;
+    b.sun_strength = b.sun_strength.max(ATMOS_SUN_FOG_STRENGTH[i]);
+    b.sun_angle = b.sun_angle.min(ATMOS_SUN_FOG_ANGLE);
+    b.sun_rgb = mix3(l.fog_color, l.spec, ATMOS_SUN_FOG_LEAN.max(DERIVED_SUN_FOG_LEAN));
+    b
+}
+
 /// `LightFogBand.dbc`, loaded once; empty without the file.
 #[derive(Resource, Default)]
 pub struct FogBandTable(pub FogBandCatalog);
@@ -197,6 +255,7 @@ pub(super) fn load_fog_bands(mut commands: Commands, world_assets: Option<ResMut
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_fog_model(
     setting: Res<FogModelSetting>,
+    atmosphere: Option<Res<AtmosphereSetting>>, // GFX (forever atmosphere)
     lighting: Res<WowLighting>,
     table: Option<Res<FogBandTable>>,
     sampler: Option<Res<LightSampler>>,
@@ -249,8 +308,15 @@ pub(super) fn update_fog_model(
         band.sun_rgb = mix3(band.sun_rgb, lighting.fog_color, 0.6 * w);
         band.end_rgb = mix3(band.end_rgb, lighting.fog_color, w);
     }
+    // GFX (forever atmosphere): only on top of Modern; Classic packs nothing.
+    let tier = match setting.modern() {
+        true => atmosphere.map_or(0, |a| a.0.min(2)),
+        false => 0,
+    };
+    let band = atmosphere_band(&band, &lighting, tier);
     let mut next = *frame;
     fill_frame(&mut next, setting.0, &lighting, &band);
+    next.atmosphere = tier;
     // MONKEY (leftovers): a `0x10` skybox fades the sun-fog lobe out by its weight.
     let no_sun = sky.map_or(0.0, |s| s.flag_weight(benilla_formats::SKYBOX_NO_SUN_FOG));
     next.sun_fog_strength *= 1.0 - no_sun.clamp(0.0, 1.0);
@@ -306,6 +372,17 @@ mod tests {
         l.celestial_dir = Vec3::new(0.0, -0.5, 0.86);
         fill_frame(&mut f, FogModel::Modern, &l, &derived_band(&l));
         assert_eq!(f.sun_fog_strength, 0.0);
+    }
+
+    #[test]
+    fn atmosphere_off_leaves_the_band_alone_and_on_strengthens_the_sun() {
+        let l = WowLighting::default();
+        let d = derived_band(&l);
+        assert_eq!(atmosphere_band(&d, &l, 0), d);
+        let on = atmosphere_band(&d, &l, 1);
+        assert!(on.sun_strength > d.sun_strength);
+        assert!(on.sun_angle < d.sun_angle);
+        assert!(atmosphere_band(&d, &l, 2).sun_strength >= on.sun_strength);
     }
 
     #[test]

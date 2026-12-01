@@ -242,6 +242,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             let w = 1.0 - smoothstep(0.0, 0.26179939, asin(clamp(dir.y, -1.0, 1.0)));
             lin = mix(lin, sky_fx::srgb_to_linear(far), w);
         }
+        // GFX (forever atmosphere): the forward-scatter glow round the sun, the same law the fogged
+        // world takes (`fog_hook::fog_atmos_glow`, 0 when off), in linear light; thinned below the
+        // horizon like the sun glow. It may pass 1.0 near the sun: the HDR bloom takes the excess.
+        let atmos_glow = fog_hook::fog_atmos_glow(dir, sky.mf_fog_d);
+        if (atmos_glow > 0.0) {
+            lin += sky_fx::srgb_to_linear(sky.mf_fog_b.rgb)
+                * (atmos_glow * smoothstep(-0.12, 0.02, dir.y));
+        }
         // Sun glow: a halo tinted by the sun and fog colours, faded at night and under cloud on the
         // CPU; below the horizon it thins out over the fog band.
         if (sky.fx.w > 0.0) {
@@ -272,7 +280,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         let out = sky_fx::linear_to_srgb(lin) + vec3<f32>(sky_fx::dither_tri(in.position.xy));
         // The horizon is already in: skip the Classic-path tail.
-        return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        // GFX (forever atmosphere): with the glow on, the sun's core keeps its HDR excess (up to 4)
+        // for the bloom; off, the clamp is the old one.
+        let sky_max = select(1.0, 4.0, atmos_glow > 0.0);
+        return vec4<f32>(clamp(out, vec3<f32>(0.0), vec3<f32>(sky_max)), 1.0);
     }
 #endif
 
@@ -292,5 +303,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let glow_w = mix(0.6, 1.0, smoothstep(-0.1, 0.05, dir.y));
     // MONKEY (rainbow): the bow, after the fog horizon like the glow.
     let bow = rainbow_light(dir, sky.bow);
-    return vec4<f32>(min(rgb * bow.a + bow.rgb + lightning_sky(dir) * glow_w, vec3<f32>(1.0)), 1.0);
+    // GFX (forever atmosphere): the Classic dome takes the same sun glow, in gamma (0 when off).
+    let atmos_classic = fog_hook::fog_atmos_glow(dir, sky.mf_fog_d)
+        * smoothstep(-0.12, 0.02, dir.y);
+    let sky_out = rgb * bow.a + bow.rgb + lightning_sky(dir) * glow_w;
+    if (atmos_classic > 0.0) {
+        return vec4<f32>(min(sky_out + sky.mf_fog_b.rgb * atmos_classic, vec3<f32>(4.0)), 1.0);
+    }
+    return vec4<f32>(min(sky_out, vec3<f32>(1.0)), 1.0);
 }

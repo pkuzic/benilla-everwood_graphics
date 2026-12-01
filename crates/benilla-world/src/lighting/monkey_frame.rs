@@ -106,7 +106,17 @@ pub struct MonkeyFrame {
     pub moon_light: f32,
     /// How far the shadow rig's hand-over to the moon has ramped (0..1).
     pub moon_shadow_confidence: f32,
+    // ── GFX (forever atmosphere): rides `fog_d.y` ──
+    /// The `atmosphere` tier (0 Off, 1 On, 2 Strong): aerial perspective + sun in-scatter on top of
+    /// the Modern fog. Packed into `fog_d.y` as `sun_fog_angle + ATMOS_LANE_STEP * tier`, because
+    /// the light blob must not grow (see `global_light::DAYLIGHT_LANE_SCALE`); 0 = the old lane.
+    pub atmosphere: u8,
 }
+
+/// GFX (forever atmosphere): the step `fog_d.y` takes per `atmosphere` tier. The sun-fog cosine is
+/// clamped to `[-1, 0.999]`, so `floor((y + 2) / 4)` recovers the tier exactly and
+/// `y - 4 * tier` the cosine. Keep in sync with `fog_hook.wgsl`'s `fog_atmos_tier`.
+pub const ATMOS_LANE_STEP: f32 = 4.0;
 
 impl MonkeyFrame {
     /// The 16 packed rows. `time_of_day` (0..1) and `night` (0..1) are the packer's own inputs.
@@ -129,7 +139,12 @@ impl MonkeyFrame {
         rows[2] = [e[0], e[1], e[2], self.end_fog_distance];
         rows[3] = [
             model,
-            self.sun_fog_angle,
+            // GFX (forever atmosphere): the tier rides the lane's spare range; tier 0 = the angle.
+            if self.atmosphere == 0 {
+                self.sun_fog_angle
+            } else {
+                self.sun_fog_angle + ATMOS_LANE_STEP * f32::from(self.atmosphere.min(2))
+            },
             self.sun_fog_dir[0],
             self.sun_fog_dir[1],
         ];
@@ -198,6 +213,7 @@ mod tests {
             moon_light_dir: [30.0, 31.0, 32.0],
             moon_light: 33.0,
             moon_shadow_confidence: 34.0,
+            atmosphere: 0,
         };
         let r = f.pack(0.25, 0.75);
         assert_eq!(r[0], [1.0, 2.0, 3.0, 4.0]);
@@ -210,6 +226,26 @@ mod tests {
         assert_eq!(r[7], [8.0, 0.25, 0.75, 34.0]);
         assert_eq!(r[15], [26.0, 27.0, 28.0, 29.0]);
         assert_eq!(r[16], [30.0, 31.0, 32.0, 33.0]);
+    }
+
+    /// GFX (forever atmosphere): the tier rides `fog_d.y` and decodes back exactly.
+    #[test]
+    fn the_atmosphere_tier_rides_the_sun_fog_angle_lane() {
+        for tier in 0u8..=2 {
+            for angle in [-1.0f32, -0.3, 0.0, 0.4, 0.999] {
+                let f = MonkeyFrame {
+                    fog_model: FogModel::Modern,
+                    fog_scene_end: 400.0,
+                    sun_fog_angle: angle,
+                    atmosphere: tier,
+                    ..Default::default()
+                };
+                let y = f.pack(0.0, 0.0)[3][1];
+                let t = ((y + 2.0) / ATMOS_LANE_STEP).floor();
+                assert_eq!(t, f32::from(tier));
+                assert!((y - ATMOS_LANE_STEP * t - angle).abs() < 1e-6);
+            }
+        }
     }
 
     /// The WGSL mirror declares the same rows; a member added on one side only would shift

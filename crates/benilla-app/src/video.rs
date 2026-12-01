@@ -179,6 +179,10 @@ pub(crate) struct VideoConfig {
     pub(crate) volumetric_fog: u8,
     // MONKEY (post): emissive HDR + bloom quality, 0 Off / 1 Low / 2 High.
     pub(crate) bloom: u8,
+    // GFX (forever): the wide soft glow, 0 Off / 1 Low / 2 High (`post::soft_glow`).
+    pub(crate) soft_glow: u8,
+    // GFX (forever): sun shining through thin leaves / sails (`dynamic_interior::bridge` packs it).
+    pub(crate) translucency: bool,
     // MONKEY (post): depth-occluded radial sun shafts.
     pub(crate) sun_shafts: bool,
     // MONKEY (post): zone/day-night LUT grading at the world-to-UI boundary.
@@ -480,6 +484,9 @@ impl Default for VideoConfig {
             volumetric_fog: 1,
             // MONKEY (post): the shipped High graphics preset uses the full-resolution tier.
             bloom: 2,
+            // GFX (forever): Off until a preset or the player picks them (Classic look).
+            soft_glow: 0,
+            translucency: false,
             // MONKEY (post): part of the shipped High graphics preset.
             sun_shafts: true,
             color_grading: true,
@@ -710,6 +717,9 @@ impl VideoKnobs<'_> {
             "volumetricfog" => cfg.volumetric_fog = v.clamp(0.0, 2.0) as u8,
             // MONKEY (post): constrain UI/console writes to the supported bloom tiers.
             "bloom" => cfg.bloom = v.clamp(0.0, 2.0) as u8,
+            // GFX (forever): the soft glow tier and the translucency switch.
+            "softglow" => cfg.soft_glow = v.clamp(0.0, 2.0) as u8,
+            "translucency" => cfg.translucency = v != 0.0,
             // MONKEY (post): the shafts lane is binary.
             "sunshafts" => cfg.sun_shafts = v != 0.0,
             "colorgrading" => cfg.color_grading = v != 0.0,

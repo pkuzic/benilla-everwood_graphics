@@ -12,6 +12,7 @@
 //! | `monkeyCullSize` | 0 Off / 0.25..4 | 1 | not governed | `benilla_world::perf_cull` (atomics) |
 //! | `monkeyZoneFog` | 0 Off / 1 On | 1 | not governed | `benilla_world::perf_cull` (atomics) |
 //! | `monkeyOcclusion` | 0 Off / 1 On | 1 | not governed | `benilla_world::perf_cull` (atomics) |
+//! | `atmosphere` | 0 Off / 1 On / 2 Strong | 0 | 1 (Ultra 2) | `benilla_world::lighting::AtmosphereSetting` |
 
 use benilla_world::ffx_glow::SkyDither;
 use benilla_world::lighting::FogModelSetting;
@@ -70,6 +71,17 @@ pub(crate) fn on_cvar(
     }
 }
 
+/// GFX (forever): the WoW Forever look rows. `atmosphere`: haze + sun in-scatter on top of the
+/// Modern fog; `WOW_ATMOSPHERE` still wins for the session (captures).
+pub(crate) fn on_cvar_forever(
+    ev: &crate::cvars::CvarChanged,
+    mut atmosphere: Mut<'_, benilla_world::lighting::AtmosphereSetting>,
+) {
+    if ev.key().as_str() == "atmosphere" {
+        atmosphere.set_from_cvar(ev.num());
+    }
+}
+
 /// MONKEY (perf P1): the long-view cull rows (`benilla_world::perf_cull`); each env override
 /// (`WOW_PERF_*`) still wins for the session.
 pub(crate) fn on_cvar_perf(ev: &crate::cvars::CvarChanged) {
@@ -103,6 +115,7 @@ impl Plugin for MonkeyGfxPlugin {
             ))
             .init_resource::<FoliageWindStrength>() // MONKEY (fix-wind)
             .init_resource::<FogModelSetting>()
+            .init_resource::<benilla_world::lighting::AtmosphereSetting>() // GFX (forever)
             .init_resource::<RainSurfaces>(); // MONKEY (wet)
     }
 }

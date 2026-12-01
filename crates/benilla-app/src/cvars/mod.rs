@@ -1274,6 +1274,11 @@ pub(crate) const GRAPHICS_PRESETS: &[(&str, [&str; 5])] = &[
     ("skyQuality",           ["0",    "1",   "1",      "2",    "2"]),
     ("skyDither",            ["0",    "1",   "1",      "1",    "1"]),
     ("fogModel",             ["0",    "1",   "1",      "1",    "1"]),
+    // GFX (forever): the haze + sun glow ride the Modern fog (ALU only), so every rung with it.
+    ("atmosphere",           ["0",    "1",   "1",      "1",    "1"]),
+    // GFX (forever): the soft glow is a small post pyramid (Medium = Low tier); translucency is ALU.
+    ("softGlow",             ["0",    "0",   "1",      "2",    "2"]),
+    ("translucency",         ["0",    "0",   "1",      "1",    "1"]),
     ("rainSurfaces",         ["0",    "1",   "1",      "1",    "1"]),
     ("torchTerrainShadows",  ["0",    "0",   "0",      "1",    "1"]),
     ("daylightWindowSplit",  ["0",    "1",   "1",      "1",    "1"]),
@@ -2122,7 +2127,10 @@ mod tests {
         let shadows = VideoConfig::default();
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
         // MONKEY (volumetric fog): include the atmospheric tier in this fixed-size default table.
-        let lighting: [(&str, f32); 51] = [
+        let lighting: [(&str, f32); 53] = [
+            // GFX (forever): the soft glow and the translucency switch.
+            ("softGlow", shadows.soft_glow as f32),
+            ("translucency", flag(shadows.translucency)),
             // GFX (volumetric light) / (moonlight): the three new rows.
             ("volumetricLight", shadows.volumetric_light as f32),
             ("volumetricLightStrength", shadows.volumetric_light_strength),
@@ -2207,7 +2215,7 @@ mod tests {
         // VideoConfig rows, 38 welds (MONKEY lampfog: + lampFog). MONKEY (wind): `foliageWind` is a world resource bridge.
         let welded: std::collections::BTreeSet<&str> = lighting.iter().map(|(n, _)| *n).collect();
         // MONKEY (volumetric fog): the atmospheric tier joins the default-consumer weld.
-        assert_eq!(welded.len(), 51, "the lighting lane welds 51 distinct rows"); // MONKEY (model gloss): + modelGloss, modelGlossStrength; MONKEY (ground anti-tile): + groundAntiTile, groundAntiTileStrength; // MONKEY (ground height blend): + groundHeightBlend, groundHeightBlendDepth; // MONKEY (ground relief): + groundRelief, groundReliefDepth; MONKEY (model relief): + modelRelief, modelReliefDepth
+        assert_eq!(welded.len(), 53, "the lighting lane welds 53 distinct rows"); // GFX (forever): + softGlow, translucency; // MONKEY (model gloss): + modelGloss, modelGlossStrength; MONKEY (ground anti-tile): + groundAntiTile, groundAntiTileStrength; // MONKEY (ground height blend): + groundHeightBlend, groundHeightBlendDepth; // MONKEY (ground relief): + groundRelief, groundReliefDepth; MONKEY (model relief): + modelRelief, modelReliefDepth
         for name in &welded {
             assert!(
                 REGISTERED.iter().any(|r| r.name == *name),
@@ -2388,7 +2396,7 @@ mod tests {
     /// disjointness that lets both labels be right at once.
     #[test]
     fn graphics_rows_are_registered_and_disjoint_from_the_lighting_ladder() {
-        assert_eq!(GRAPHICS_PRESETS.len(), 18, "add the row count with the row"); // MONKEY (model gloss): + modelGloss; MONKEY (ground anti-tile): + groundAntiTile; MONKEY (aniso): + anisotropic; // MONKEY (ground relief): + groundRelief; MONKEY (model relief): + modelRelief
+        assert_eq!(GRAPHICS_PRESETS.len(), 21, "add the row count with the row"); // GFX (forever): + atmosphere, softGlow, translucency; // MONKEY (model gloss): + modelGloss; MONKEY (ground anti-tile): + groundAntiTile; MONKEY (aniso): + anisotropic; // MONKEY (ground relief): + groundRelief; MONKEY (model relief): + modelRelief
         let cvars = fresh_registry();
         for (k, values) in GRAPHICS_PRESETS {
             assert!(cvars.get(k).is_some(), "{k}: not registered");
@@ -2702,11 +2710,18 @@ mod tests {
                         flag(res::<benilla_world::lighting::FogModelSetting>(&app).modern())
                     }
                     "rainSurfaces" => flag(res::<benilla_world::weather::RainSurfaces>(&app).0),
+                    // GFX (forever)
+                    "atmosphere" => {
+                        res::<benilla_world::lighting::AtmosphereSetting>(&app).0 as f32
+                    }
                     "torchTerrainShadows" => flag(video.torch_terrain_shadows),
                     "daylightWindowSplit" => flag(video.daylight_window_split),
                     "ambientOcclusion" => video.ambient_occlusion as f32,
                     "zoneSkyboxes" => flag(res::<benilla_world::skybox::ZoneSkyboxes>(&app).0),
                     "lampFog" => video.lamp_fog as f32,
+                    // GFX (forever)
+                    "softGlow" => video.soft_glow as f32,
+                    "translucency" => flag(video.translucency),
                     // GFX (volumetric light) / (moonlight)
                     "volumetricLight" => video.volumetric_light as f32,
                     "moonLight" => video.moon_light,
@@ -4169,6 +4184,7 @@ mod tests {
             .init_resource::<benilla_world::wind::FoliageWind>()
             .init_resource::<benilla_world::wind::FoliageWindStrength>()
             .init_resource::<benilla_world::weather::RainSurfaces>()
+            .init_resource::<benilla_world::lighting::AtmosphereSetting>() // GFX (forever)
             .insert_resource(crate::zone_skybox::ZoneSkyboxOverride(None))
             .init_resource::<benilla_world::skybox::ZoneSkyboxes>()
             .add_plugins(CvarPlugin);

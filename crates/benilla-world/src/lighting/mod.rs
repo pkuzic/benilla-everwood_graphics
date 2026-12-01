@@ -15,11 +15,11 @@ mod monkey_frame; // MONKEY (p0 MonkeyFrame): the programme's per-frame block af
 pub use monkey_frame::{FogModel, MonkeyFrame, MAX_BENDERS, MONKEY_FRAME_ROWS};
 pub mod fog_model; // MONKEY (fog): the Modern fog model's CPU half (MonkeyFrame fog rows)
 pub mod zone_fog; // MONKEY (perf P1): per-zone fog multipliers (cvar monkeyZoneFog)
-pub use fog_model::FogModelSetting;
+pub use fog_model::{AtmosphereSetting, FogModelSetting}; // GFX (forever atmosphere)
 mod lava_light; // MONKEY (lava light): magma surface fixtures and their independent gain
 mod moonlight; // GFX (moonlight): the moon as an additive night light (MonkeyFrame row 16)
 pub use lava_light::{LavaLight, LavaLightGain};
-pub use moonlight::{moon_light_intensity, MoonLight, MOON_LIGHT_BASE};
+pub use moonlight::{moon_light_intensity, MoonLight, Translucency, MOON_LIGHT_BASE}; // GFX (forever): Translucency
 mod prop_probes; // the per-instance interior-prop SH probe table (slot ↔ MeshTag payload)
 mod resolve; // the per-frame time-of-day sample into WowLighting + the WMO interior-fog crossfade
 mod sh; // the model SH light-probe coefficient math
@@ -354,6 +354,9 @@ impl Plugin for LightingPlugin {
             );
         // MONKEY (fog): the fog-model setting, LightFogBand.dbc and the per-frame fog rows.
         app.init_resource::<fog_model::FogModelSetting>()
+            // GFX (forever atmosphere): seeded with the env override; the cvar bridge sets it.
+            .init_resource::<fog_model::AtmosphereSetting>()
+            .init_resource::<moonlight::Translucency>() // GFX (forever)
             .init_resource::<fog_model::FogBandTable>()
             .add_systems(Startup, fog_model::load_fog_bands.after(AssetSet::Open))
             .add_systems(

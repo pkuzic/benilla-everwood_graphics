@@ -27,6 +27,7 @@
     mesh_view_bindings::{lights, view},
     shadows,
     mesh_functions,
+    pbr_types, // GFX (forever): the double-sided flag for the translucency lane
 }
 // MONKEY (shadow hook): the realtime directional-shadow term (fetch + edge/night fade) lives here.
 #import benilla::shadow_hook
@@ -378,6 +379,8 @@ fn torch_entity_debug_factor(P: vec3<f32>, N: vec3<f32>) -> f32 {
 // `debug_panel::VANILLA_ALPHA_KEY_REF`. Used to re-apply the hard cutout on the distance-fade blend
 // twin so its silhouette matches the steady cutout exactly.
 const VANILLA_ALPHA_KEY: f32 = 0.8784314;
+// GFX (forever): the translucency lane's strength at full back-light (sun straight behind the face).
+const TRANSLUCENCY_GAIN: f32 = 0.9;
 
 // The detail-doodad pass's stage-0 `D3DSAMP_MIPMAPLODBIAS = +0.25` (`0x6813f4`).
 const DETAIL_DOODAD_LOD_BIAS: f32 = 0.25;
@@ -1626,7 +1629,8 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
         // MONKEY (wmo surface lights): Classic retains its MCNK vertex pick. Enhanced WMO
         // picks once at the fragment instead; no per-vertex table walk on that lane.
         out.ext_sel = EXT_SEL_NONE;
-        if (fract(wow_light.monkey.misc.x) == 0.0) {
+        // GFX (forever): `misc.x`'s fraction is 0.5 (the gate) + 0.25 (translucency); test the gate bit.
+        if (fract(wow_light.monkey.misc.x) < 0.5) {
             out.ext_sel = wmo_exterior_pick(out.world_position.xyz);
         }
     } else if (m.model_flags.x > 0.5 || m.model_flags.z > 0.5) {
@@ -2111,7 +2115,8 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
         // Enhanced exterior WMO ranks at the receiving fragment, within the existing 48 yd reach.
         // Props keep their placement pick, interior receivers their room lane, Classic its old pick.
         var exterior_selection = in.ext_sel;
-        if (is_wmo && fract(wow_light.monkey.misc.x) > 0.0) {
+        // GFX (forever): the gate bit (0.5) of the fraction; translucency rides 0.25.
+        if (is_wmo && fract(wow_light.monkey.misc.x) >= 0.5) {
             exterior_selection = point_light_pick(in.world_position.xyz, 0.0);
         }
         // MONKEY (local-light consistency): the selected exterior lights per fragment, never
@@ -2214,6 +2219,25 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
         if (!relief_int) {
             let relief_tex = select(base.rgb, base.rgb * m.tint.rgb, is_wmo);
             lit_rgb = clamp(lit_rgb + relief_tex * relief_c * relief_de, vec3<f32>(0.0), relief_tex);
+        }
+    }
+    // GFX (forever): translucency (cvar `translucency`, `misc.x` fraction bit 0.25). Thin exterior
+    // M2 geometry — alpha-tested or double-sided batches: leaves, grass, sails, banners, cloth —
+    // passes the sun through when the camera looks toward the sun from its shaded side. The term
+    // is the sun diffuse × the texel × a forward lobe × how far the sun is behind the face we see,
+    // × the realtime sun shadow. Off, nothing here runs.
+    if (fract(wow_light.monkey.misc.x * 2.0) >= 0.5 && !is_interior && !is_rig && !is_emissive
+        && !is_wmo && wow_light.light_sun.w > 0.5 && sun_lane_w > 0.0) {
+        let thin_alpha = (pbr_input.material.flags >> 29u) == 1u;
+        let thin_sided = (pbr_input.material.flags
+            & pbr_types::STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT) != 0u;
+        if (thin_alpha || thin_sided) {
+            let V = normalize(view.world_position.xyz - in.world_position.xyz);
+            let n_seen = select(-n_lit, n_lit, dot(n_lit, V) >= 0.0);
+            let behind = max(-dot(n_seen, L), 0.0);
+            let lobe = pow(max(dot(-V, L), 0.0), 4.0);
+            let trans = TRANSLUCENCY_GAIN * lobe * (0.3 + 0.7 * behind) * player_shadow * sun_lane_w;
+            lit_rgb = lit_rgb + base.rgb * wow_light.light_diffuse.rgb * trans;
         }
     }
     // MONKEY (dynamic interiors, `interiorLight` on): an INDOOR unit / GameObject / WMO prop — the
