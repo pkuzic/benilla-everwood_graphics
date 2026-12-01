@@ -1663,6 +1663,18 @@ fn build_light_data(
         fresh.points[2 * i + 1] = [rgb[0], rgb[1], rgb[2], *lane];
         claim.write(&mut claims.0[i * ROOM_CLAIM_STRIDE..][..ROOM_CLAIM_STRIDE]);
     }
+    // MONKEY (perf 1115 light early-out): row 510 (first row past the 255-entry cap) = the sort
+    // origin + the largest packed range, so `point_light_pick` (static_gx.wgsl / wow_model.wgsl)
+    // can stop at the first entry no anchor could reach. `.w = 0` keeps the full walk.
+    static LIGHT_EARLYOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let max_range = pts.iter().fold(0.0f32, |m, e| m.max(e.2));
+    let early = *LIGHT_EARLYOUT
+        .get_or_init(|| crate::perf_switch::enabled("WOW_PERF_LIGHT_EARLYOUT"));
+    fresh.points[2 * MAX_LIVE_POINT_LIGHTS] = if early && max_range.is_finite() && max_range > 0.0 {
+        [cam_pos.x, cam_pos.y, cam_pos.z, max_range]
+    } else {
+        [0.0; 4]
+    };
     // MONKEY (lampfog): same order and values as the rows above. This is intentionally updated
     // after the 255-entry truncate, so a CPU post effect can never see a light the shaders cannot.
     let next_points: Vec<_> = pts

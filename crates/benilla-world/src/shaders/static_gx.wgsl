@@ -788,7 +788,21 @@ fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
     for (var s = 0u; s < EXT_SEL_K; s = s + 1u) {
         sd[s] = 1e30;
     }
+    // MONKEY (perf 1115 light early-out): the table is sorted nearest-CAMERA-first and row 510
+    // carries `[camera.xyz, max range]` (0 = off, WOW_PERF_LIGHT_EARLYOUT=0). A light farther from
+    // the camera than |anchor-camera| + max range is out of range of the anchor (triangle
+    // inequality), and so is every later one: the `dc2 > range^2` reject below would skip them all.
+    let pick_hdr = wow_light.points[510u];
+    var pick_lim2 = 1e30;
+    if (pick_hdr.w > 0.0) {
+        let lim = distance(anchor, pick_hdr.xyz) + pick_hdr.w + 1.0;
+        pick_lim2 = lim * lim;
+    }
     for (var i = 0u; i < count; i = i + 1u) {
+        let pick_dc = wow_light.points[2u * i].xyz - pick_hdr.xyz;
+        if (dot(pick_dc, pick_dc) > pick_lim2) {
+            break;
+        }
         // MONKEY (light lanes): skip INTERIOR fixtures (colour row `.w > 0.5`) — mirrored from
         // wow_model.wgsl. This is the EXTERIOR doodad/MODD-prop family (a WMO surface takes
         // `wmo_exterior_point_sum` or nothing), so a building's own fixtures must not reach it — the
@@ -1892,10 +1906,30 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         uv_mixed.y = clamp(uv_mixed.y, inset.y, 1.0 - inset.y);
     }
     // The render-scale LOD bias: bevy's material path applies it for free, this lane by hand.
+    var base = vec4<f32>(1.0);
+#ifdef GX_ONE_TAP
+    // MONKEY (perf 1115 one tap): the three biased taps below ran for every fragment and two were
+    // thrown away. The derivatives are taken here, in uniform control flow, from the SAME uvs the
+    // implicit taps differentiated; scaling them by exp2(bias) is the bias (same LOD, same
+    // anisotropy ratio), so only the selected tap is fetched inside the branch.
+    let bias_k = exp2(view.mip_bias);
+    let gs_x = dpdx(uv_s) * bias_k;
+    let gs_y = dpdy(uv_s) * bias_k;
+    let gm_x = dpdx(uv_mixed) * bias_k;
+    let gm_y = dpdy(uv_mixed) * bias_k;
+    if (textured) {
+        if (wrap_x && wrap_y) {
+            base = textureSampleGrad(tex_array, samp_repeat, uv_s, layer, gs_x, gs_y);
+        } else if (!wrap_x && !wrap_y) {
+            base = textureSampleGrad(tex_array, samp_clamp, uv_s, layer, gs_x, gs_y);
+        } else {
+            base = textureSampleGrad(tex_array, samp_repeat, uv_mixed, layer, gm_x, gm_y);
+        }
+    }
+#else
     let c_repeat = textureSampleBias(tex_array, samp_repeat, uv_s, layer, view.mip_bias);
     let c_clamp = textureSampleBias(tex_array, samp_clamp, uv_s, layer, view.mip_bias);
     let c_mixed = textureSampleBias(tex_array, samp_repeat, uv_mixed, layer, view.mip_bias);
-    var base = vec4<f32>(1.0);
     if (textured) {
         if (wrap_x && wrap_y) {
             base = c_repeat;
@@ -1905,6 +1939,7 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             base = c_mixed;
         }
     }
+#endif
 #ifdef GX_CUTOUT
     if (base.a < VANILLA_ALPHA_KEY) {
         discard;

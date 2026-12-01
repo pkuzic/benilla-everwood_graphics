@@ -351,26 +351,52 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // OPT-IN (`WOW_ST_SCHEDULES=1`): with it on by default the client panicked entering character select
     // (`char_select::debug_select_dialog` ran before `CharSelectEnteredAt` existed) — some systems rely on
     // the multi-threaded executor's incidental order. Off until those orderings are made explicit.
-    if std::env::var_os("WOW_ST_SCHEDULES").is_some() {
+    // MONKEY (perf 1115 b): split. The Fixed* schedules hold only `cap_overstep`, the Passes counter,
+    // gizmo contexts and avian's physics driver — nothing char-select or state related — so they go
+    // single-threaded BY DEFAULT (`WOW_PERF_ST_FIXED=0` = old multi-threaded). The rest stays opt-in:
+    // `WOW_ST_SCHEDULES=1` (all, as before) or a list `first,preupdate,state,last,spawnscene` to bisect
+    // which flip broke character select.
+    {
         fn single(app: &mut App, label: impl bevy::ecs::schedule::ScheduleLabel) {
             app.edit_schedule(label, |s| {
                 s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
             });
         }
-        single(&mut app, First);
-        single(&mut app, PreUpdate);
-        single(&mut app, StateTransition);
-        single(&mut app, Last);
-        single(&mut app, SpawnScene);
-        single(&mut app, FixedFirst);
-        single(&mut app, FixedPreUpdate);
-        single(&mut app, FixedUpdate);
-        single(&mut app, FixedPostUpdate);
-        single(&mut app, FixedLast);
-        println!(
-            "executor: First/PreUpdate/StateTransition/Last/SpawnScene/Fixed* -> single-threaded \
-             (opt-in WOW_ST_SCHEDULES=1)"
-        );
+        let list = std::env::var("WOW_ST_SCHEDULES").unwrap_or_default().to_ascii_lowercase();
+        let all = list.trim() == "1";
+        let want = |name: &str| all || list.split(',').any(|s| s.trim() == name);
+        let mut done: Vec<&str> = Vec::new();
+        if want("first") {
+            single(&mut app, First);
+            done.push("First");
+        }
+        if want("preupdate") {
+            single(&mut app, PreUpdate);
+            done.push("PreUpdate");
+        }
+        if want("state") {
+            single(&mut app, StateTransition);
+            done.push("StateTransition");
+        }
+        if want("last") {
+            single(&mut app, Last);
+            done.push("Last");
+        }
+        if want("spawnscene") {
+            single(&mut app, SpawnScene);
+            done.push("SpawnScene");
+        }
+        if want("fixed") || benilla_world::perf_switch::enabled("WOW_PERF_ST_FIXED") {
+            single(&mut app, FixedFirst);
+            single(&mut app, FixedPreUpdate);
+            single(&mut app, FixedUpdate);
+            single(&mut app, FixedPostUpdate);
+            single(&mut app, FixedLast);
+            done.push("Fixed*");
+        }
+        if !done.is_empty() {
+            println!("executor: {} -> single-threaded", done.join("/"));
+        }
     }
     // The build banner ships in every build: which build produced a log is the first thing a report
     // from another machine must establish.

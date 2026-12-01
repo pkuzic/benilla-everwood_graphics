@@ -622,7 +622,21 @@ fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
     for (var s = 0u; s < EXT_SEL_K; s = s + 1u) {
         sd[s] = 1e30;
     }
+    // MONKEY (perf 1115 light early-out): the table is sorted nearest-CAMERA-first and row 510
+    // carries `[camera.xyz, max range]` (0 = off, WOW_PERF_LIGHT_EARLYOUT=0). A light farther from
+    // the camera than |anchor-camera| + max range is out of range of the anchor (triangle
+    // inequality), and so is every later one: the `dc2 > range^2` reject below would skip them all.
+    let pick_hdr = wow_light.points[510u];
+    var pick_lim2 = 1e30;
+    if (pick_hdr.w > 0.0) {
+        let lim = distance(anchor, pick_hdr.xyz) + pick_hdr.w + 1.0;
+        pick_lim2 = lim * lim;
+    }
     for (var i = 0u; i < count; i = i + 1u) {
+        let pick_dc = wow_light.points[2u * i].xyz - pick_hdr.xyz;
+        if (dot(pick_dc, pick_dc) > pick_lim2) {
+            break;
+        }
         // MONKEY (light lanes): skip INTERIOR fixtures (colour row `.w > 0.5`) — they light the
         // room that claims them and nothing else. Before the split, a proximity-admitted inn
         // fixture reached every exterior receiver near the building through its own walls. Skipped

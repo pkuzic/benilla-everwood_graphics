@@ -487,6 +487,11 @@ fn prepare_static_gx(
                 if cutout {
                     defs.push(ShaderDefVal::from("GX_CUTOUT"));
                 }
+                // MONKEY (perf 1115 one tap): sample only the base tap the wrap mode uses
+                // (`WOW_PERF_GX_ONE_TAP=0` = the old three taps).
+                if crate::perf_switch::enabled("WOW_PERF_GX_ONE_TAP") {
+                    defs.push(ShaderDefVal::from("GX_ONE_TAP"));
+                }
                 let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
                     label: Some(
                         format!("static_gx c{} t{}", u8::from(cutout), u8::from(two_sided)).into(),
