@@ -70,7 +70,9 @@ pub(super) fn sand_wind_drive(light: f32, heavy: f32) -> (f32, f32, f32) {
 }
 
 /// The rain wind at heavy 0 and 1, yd/s: under the ~32 yd/s fall, 10 yd/s slants ~17°.
-const RAIN_WIND_CALM: f32 = 1.0;
+/// MONKEY (wind 2): light rain is breezy (2.5 yd/s, ~4 degrees); the slant caps at 15 yd/s (~25).
+const RAIN_WIND_CALM: f32 = 2.5;
+pub(super) const RAIN_WIND_MAX: f32 = 15.0;
 const RAIN_WIND_HEAVY: f32 = 10.0;
 const RAIN_GUST: f32 = 0.4;
 

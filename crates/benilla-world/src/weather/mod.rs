@@ -301,7 +301,7 @@ impl WeatherState {
         self.rain_storm = rain_heavy * gain;
         self.rain_wind = self
             .rain_wind_model
-            .step(dt, (self.rain_a > 0.3).then(|| storm::rain_wind_drive(rain_heavy)));
+            .step(dt, (self.rain_a > 0.25).then(|| storm::rain_wind_drive(rain_heavy)));
         // Lightning keys on the live rain only (a type change stops new strikes at once) and is
         // off at `weatherDensity 0` with the other extras.
         let level = if self.effect_kind == WeatherKind::Rain && a >= storm::THUNDER_A && gain > 0.0
@@ -318,6 +318,30 @@ impl WeatherState {
         self.lightning_seq = self.lightning_model.strike_seq;
         self.lightning_sheet = self.lightning_model.last_sheet;
         struck
+    }
+
+    /// MONKEY (wind 2): lay the three precipitation winds on the shared [`crate::wind::WindField`]:
+    /// the models keep their strength (mean, gust and the `weatherDensity`-free physics), the
+    /// heading is the field's, so rain, snow and sand slant the way the trees bend and the capes
+    /// blow, and the field's gust swells and eases them. Rain is capped at ~25 degrees of slant
+    /// (15 yd/s against the ~32 yd/s fall).
+    pub(crate) fn align_winds(&mut self, dir: Vec2, gust: f32) {
+        let dir = Vec3::new(dir.x, 0.0, dir.y);
+        if !dir.is_finite() || dir.length_squared() < 0.5 {
+            return;
+        }
+        let swell = 0.85 + 0.5 * gust.clamp(0.0, 1.0);
+        let aim = |v: Vec3, cap: f32| {
+            let m = v.length();
+            if m > 1.0e-4 {
+                dir * (m * swell).min(cap)
+            } else {
+                v
+            }
+        };
+        self.snow_wind = aim(self.snow_wind, f32::INFINITY);
+        self.sand_wind = aim(self.sand_wind, f32::INFINITY);
+        self.rain_wind = aim(self.rain_wind, storm::RAIN_WIND_MAX);
     }
 
     /// MONKEY (blizzard): the raw blizzard factor (no `weatherDensity` gain), for the physics that
@@ -391,6 +415,8 @@ fn weather_tick(
     mut env_script: Local<Option<Vec<EnvStep>>>,
     mut dump: Local<Option<bool>>,
     mut next_dump: Local<f64>,
+    // MONKEY (wind 2): the shared wind field the precipitation slants with.
+    wind: Option<Res<crate::wind::WindField>>,
 ) {
     let now = time.elapsed_secs_f64();
     // The `WOW_WEATHER` script drives the panel override, so captures and headless runs can
@@ -434,6 +460,10 @@ fn weather_tick(
     state.resolve(now);
     state.resolve_snow(time.delta_secs()); // MONKEY (blizzard)
     let struck = state.resolve_storms(time.delta_secs()); // MONKEY (storms)
+    // MONKEY (wind 2): heading and gusts from the shared field.
+    if let Some(w) = wind.as_deref() {
+        state.align_winds(w.sample.dir, w.sample.gust);
+    }
 
     // `WOW_WEATHER_DUMP=1` prints the live ramp at 1 Hz while a transition is in flight.
     if dump.is_none() {
