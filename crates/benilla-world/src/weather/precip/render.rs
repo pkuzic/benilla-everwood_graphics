@@ -18,6 +18,8 @@ pub(super) fn push_streaks(
     tilt: Quat,
     cam: Vec3,
     skip_r: f32,
+    // MONKEY (rain types): the grade's streak length and width.
+    look: &super::look::RainLook,
 ) {
     let white = [1.0, 1.0, 1.0, 1.0];
     let skip2 = skip_r * skip_r;
@@ -27,8 +29,8 @@ pub(super) fn push_streaks(
         }
         let anti_vel = -d.vel.normalize_or(Vec3::NEG_Y);
         let to_cam = (cam - d.pos).normalize_or(Vec3::X);
-        let right = to_cam.cross(anti_vel).normalize_or(Vec3::X) * STREAK_HALF_W;
-        let apex = d.pos + tilt * (anti_vel * STREAK_TAIL);
+        let right = to_cam.cross(anti_vel).normalize_or(Vec3::X) * STREAK_HALF_W * look.width;
+        let apex = d.pos + tilt * (anti_vel * (STREAK_TAIL * look.len));
         for (pos, uv) in [
             (d.pos - right, [0.0, 1.0]),
             (d.pos + right, [1.0, 1.0]),

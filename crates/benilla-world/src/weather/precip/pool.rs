@@ -304,6 +304,8 @@ pub(super) fn run_kind(
     // MONKEY (storms): the storm wind folded into the reference kernel's velocity (rain); zero is
     // the reference exactly.
     push: Vec3,
+    // MONKEY (rain types): the rain grade's look; `RainLook::MEDIUM` is the reference.
+    look: &RainLook,
 ) {
     let density = weather.density_for(kind);
     let wind_now = drive.map_or(Vec3::ZERO, |d| d.wind);
@@ -326,6 +328,7 @@ pub(super) fn run_kind(
         * p
         * density
         * REF_FPS_GAIN
+        * look.rate // MONKEY (rain types)
         * drive.map_or(1.0, |d| 1.0 + SNOW_BLIZZARD_RATE * d.blizzard); // MONKEY (blizzard)
     let quota = rate * dt.min(DT_CAP);
     if quota > 1.0 {
@@ -352,10 +355,20 @@ pub(super) fn run_kind(
                 ]),
                 None => {
                     let (mut s, mut v) = spawn_particle(kind, w, origin, wind.slab, r);
+                    // MONKEY (rain types): a slower (drizzle) or faster (heavy) fall: scale the
+                    // whole velocity and re-back-project the spawn along it, so arrivals stay
+                    // centred and the slant is kept.
+                    if (look.speed - 1.0).abs() > 1e-4 {
+                        let z_off = spawn_box(kind).1;
+                        let base = s + wind.slab * (v * (z_off / -v.y));
+                        v *= look.speed;
+                        s = base - wind.slab * (v * (z_off / -v.y));
+                    }
                     // MONKEY (storms): each drop takes `k·push` (k from the drift draw, no new
                     // draw) and is born that much further upwind, so arrivals stay centred.
                     if push != Vec3::ZERO {
-                        let extra = push * (STORM_PUSH_K_BASE + STORM_PUSH_K_SPAN * r[3]);
+                        let extra =
+                            push * look.push * (STORM_PUSH_K_BASE + STORM_PUSH_K_SPAN * r[3]);
                         s -= extra * (spawn_box(kind).1 / -v.y);
                         v += extra;
                     }

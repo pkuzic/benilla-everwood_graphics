@@ -47,9 +47,9 @@ pub(super) fn rain_heavy(a: f32) -> f32 {
     smoothstep(0.62, 0.9, a)
 }
 
-/// Lightning starts at this channel A (heavy rain, the server's 0.80–1.0 band and the top of the
-/// medium one).
-pub(super) const THUNDER_A: f32 = 0.7;
+/// Lightning starts at this channel A. MONKEY (rain types): the server's heavy band is 0.80-1.0;
+/// its lower half is heavy rain without thunder, its upper half (A >= 0.9) a thunderstorm.
+pub(super) const THUNDER_A: f32 = 0.9;
 
 /// The sand wind: `mean = CALM + LIGHT·light + (HEAVY − that)·heavy` yd/s, gust depth and veer.
 const SAND_WIND_CALM: f32 = 2.0;

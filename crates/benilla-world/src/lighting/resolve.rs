@@ -263,20 +263,21 @@ pub(super) fn update_time_lighting(
     // MONKEY (storms): the dust wall, the heavy-rain darkening and the lightning flash, all 0 under
     // `WOW_STORMS=0` and underwater. Indoors (the interior crossfade) the flash is a faint glow
     // through the windows.
-    let (sand_light, sand_heavy, rain_storm, flash) = match &weather {
+    let (sand_light, sand_heavy, rain_storm, rain_thunder, flash) = match &weather {
         Some(w) if !submerged.any() => (
             w.sand_light,
             w.sand_storm,
             w.rain_storm,
+            w.rain_thunder, // MONKEY (rain types)
             w.lightning * (1.0 - STORM_FLASH_INDOOR_CUT * wmo_ramp.t()),
         ),
-        _ => (0.0, 0.0, 0.0, 0.0),
+        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
     };
     if sand_light > 0.0 || sand_heavy > 0.0 {
         sand_atmosphere(&mut atmo, sand_light, sand_heavy, celestial_dir.y);
     }
     if rain_storm > 0.0 {
-        rain_storm_atmosphere(&mut atmo, rain_storm);
+        rain_storm_atmosphere(&mut atmo, rain_storm, rain_thunder);
     }
     if flash > 0.0 {
         lightning_atmosphere(&mut atmo, flash);
@@ -294,6 +295,8 @@ pub(super) fn update_time_lighting(
     let (fog_start, fog_end) = snow_fog(fog_start, fog_end, snow_light, whiteout);
     // MONKEY (storms): the sand fog window.
     let (fog_start, fog_end) = sand_fog(fog_start, fog_end, sand_light, sand_heavy);
+    // MONKEY (rain types): heavy rain and thunderstorms shorten the view.
+    let (fog_start, fog_end) = rain_fog(fog_start, fog_end, rain_storm, rain_thunder);
     // The interior crossfade is its own triple; the scene fog stays untouched. Submerged, the
     // underwater param owns the fog and the ramp is bypassed, as the reference snaps it for magma
     // and slime inside an MFOG interior (`0x6cef6f`); the reference's MFOG underwater block
@@ -509,6 +512,12 @@ const SAND_SKY: f32 = 0.92;
 /// The heavy-rain storm light: ambient, sun and fog darkened by these shares at heavy 1.
 const RAIN_DARK_LIGHT: f32 = 0.2;
 const RAIN_DARK_FOG: f32 = 0.15;
+/// MONKEY (rain types): the extra storm-light darkening of a thunderstorm, and the rain fog
+/// window: heavy rain pulls the fog end in by this share and the start by half of it; a
+/// thunderstorm adds its own share (lowest visibility).
+const RAIN_DARK_THUNDER: f32 = 0.1;
+const RAIN_FOG_HEAVY: f32 = 0.12;
+const RAIN_FOG_THUNDER: f32 = 0.15;
 
 /// The lightning flash colour (gamma, cold white-blue) and how far each band goes to it at flash 1.
 const FLASH_COLOR: [f32; 3] = [0.82, 0.88, 1.0];
@@ -559,9 +568,22 @@ fn sand_fog(start: f32, end: f32, light: f32, heavy: f32) -> (f32, f32) {
     (start.min(end - 1.0), end)
 }
 
+/// MONKEY (rain types): the rain fog window: heavy rain (`heavy` 0..1) pulls the end in by 30 %
+/// and the start by 15 %, a thunderstorm another 20 % of the end: the lowest visibility. Never
+/// lengthens, never inverts the window.
+fn rain_fog(start: f32, end: f32, heavy: f32, thunder: f32) -> (f32, f32) {
+    if heavy <= 0.0 {
+        return (start, end);
+    }
+    let end2 = end * (1.0 - RAIN_FOG_HEAVY * heavy - RAIN_FOG_THUNDER * thunder * heavy);
+    let start2 = start - start.max(0.0) * 0.5 * RAIN_FOG_HEAVY * heavy;
+    (start2.min(end2 - 1.0), end2.min(end))
+}
+
 /// Heavy rain darkens the storm light a little further.
-fn rain_storm_atmosphere(atmo: &mut Atmosphere, heavy: f32) {
-    let l = 1.0 - RAIN_DARK_LIGHT * heavy;
+fn rain_storm_atmosphere(atmo: &mut Atmosphere, heavy: f32, thunder: f32) {
+    // MONKEY (rain types): a thunderstorm darkens a little further still.
+    let l = 1.0 - RAIN_DARK_LIGHT * heavy - RAIN_DARK_THUNDER * thunder * heavy;
     atmo.ambient = atmo.ambient.map(|c| c * l);
     atmo.sun_diffuse = atmo.sun_diffuse.map(|c| c * l);
     atmo.sun_color = atmo.sun_color.map(|c| c * l);
@@ -599,6 +621,15 @@ mod storm_tests {
         // Never lengthens a short zone window.
         let (_, e) = sand_fog(10.0, 30.0, 1.0, 1.0);
         assert!(e <= 30.0);
+    }
+
+    #[test]
+    fn rain_fog_window() {
+        assert_eq!(rain_fog(125.0, 500.0, 0.0, 0.0), (125.0, 500.0));
+        let (s, e) = rain_fog(125.0, 500.0, 1.0, 0.0);
+        assert!((e - 440.0).abs() < 1e-3 && s < 125.0, "{s} {e}");
+        let (_, e) = rain_fog(125.0, 500.0, 1.0, 1.0);
+        assert!((e - 365.0).abs() < 1e-3, "storm end {e}");
     }
 
     #[test]

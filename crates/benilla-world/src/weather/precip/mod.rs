@@ -18,6 +18,7 @@ use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
 use super::{WeatherKind, WeatherState, WeatherTick};
 
 mod census;
+mod look; // MONKEY (rain types): the per-grade rain look
 mod glassy; // MONKEY (weather 4): near rain as water droplets, splash crowns
 mod mist;
 mod near; // MONKEY (blizzard): the near-field flake layer
@@ -26,6 +27,7 @@ mod render;
 mod sand; // MONKEY (storms): the sandstorm's blowing grains
 mod wind;
 use census::{census, profile};
+pub(crate) use look::RainLook;
 use mist::{push_mist, run_mist, Mist};
 use near::{run_near, NearField};
 use pool::{run_kind, HeightCache, Pool, SnowDrive};
@@ -318,6 +320,8 @@ fn simulate_precip(
         mist.cut();
     }
 
+    // MONKEY (rain types): this frame's grade look.
+    let look = RainLook::of(&weather);
     run_kind(
         rain,
         WeatherKind::Rain,
@@ -333,11 +337,13 @@ fn simulate_precip(
         None,
         // MONKEY (storms): heavy rain slants on the storm wind (zero under `WOW_STORMS=0`).
         weather.rain_wind,
+        &look,
     );
     // MONKEY (weather 4): splash crowns at the new landings near the eye, medium rain and up.
     glassy::step_crowns(crowns, dt);
     if weather.storms_on {
-        let grade = super::snow::smoothstep(0.2, 0.7, weather.density_for(WeatherKind::Rain));
+        let grade = super::snow::smoothstep(0.2, 0.7, weather.density_for(WeatherKind::Rain))
+            * look.crowns; // MONKEY (rain types)
         glassy::spawn_crowns(crowns, &rain.patters, dt, cam_pos, grade, rng, |p| {
             1.0 - shelter.as_ref().map_or(0.0, |s| s.shelter_at(p))
         });
@@ -358,6 +364,7 @@ fn simulate_precip(
         cam_pos,
         drive,
         Vec3::ZERO,
+        &RainLook::MEDIUM,
     );
     // MONKEY (blizzard): the near field, on the snow's cast plane so the height cache is shared.
     run_near(
@@ -387,6 +394,21 @@ fn simulate_precip(
         cam_pos,
         cam_pos.y + SNOW_Z_OFF,
     );
+
+    // MONKEY (rain types): `WOW_RAIN_DUMP=1`, once a second while it rains.
+    if look::dump_enabled() && weather.effect_kind == WeatherKind::Rain && time.elapsed_secs().fract() < dt {
+        let a = weather.rain_grade_a();
+        let n = rain.drops.len().max(1) as f32;
+        let speed = rain.drops.iter().map(|d| d.vel.length()).sum::<f32>() / n;
+        println!(
+            "[rain] grade A={a:.3} tier={} w(light/med/heavy)={:.2}/{:.2}/{:.2} storm={:.2} drops={} speed={speed:.1} yd/s streak={:.2} yd x{:.2} width x{:.2} rate x{:.2} crowns={} (x{:.2}) veil={:.2}",
+            look::tier_name(a),
+            look.w[0], look.w[1], look.w[2], look.storm,
+            rain.drops.len(),
+            STREAK_TAIL * look.len, look.len, look.width, look.rate,
+            crowns.len(), look.crowns, look.veil,
+        );
+    }
 
     // The 1 Hz state log, while there is weather or anything left in the pools.
     *census_frames += 1;
@@ -509,8 +531,9 @@ fn push_precip(
     // MONKEY (weather 4): with the storms on, the drops near the eye draw as droplets instead.
     let glassy_on = weather.storms_on;
     let skip_r = if glassy_on { glassy::STREAK_SKIP_R } else { 0.0 };
+    let look = RainLook::of(&weather); // MONKEY (rain types)
     let start = quads.begin();
-    push_streaks(&mut quads.verts, &precip.rain.drops, wind.tilt, cam_pos, skip_r);
+    push_streaks(&mut quads.verts, &precip.rain.drops, wind.tilt, cam_pos, skip_r, &look);
     quads.commit_tris(
         start,
         spec(&assets.streak, EffectBlend::Mod2x, EffectFog::Rain),
@@ -542,6 +565,7 @@ fn push_precip(
             wind.tilt,
             &view,
             &near_lamps,
+            &look,
         );
         let cam_rel = |s: EffectDrawSpec| EffectDrawSpec {
             cam_relative: true,

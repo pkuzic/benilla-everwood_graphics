@@ -48,11 +48,18 @@ pub struct Wetness {
 
 impl Wetness {
     /// One real-time step. `rain` is the rain rate 0..1 (0 when not raining).
+    #[cfg(test)]
     fn step(&mut self, rain: f32, dt: f32) {
+        self.step_rate(rain, 1.0, dt);
+    }
+
+    /// MONKEY (rain types): [`Self::step`] with the wetting rate scaled (heavy and storm rain
+    /// soak faster, so the puddle sheen builds sooner).
+    fn step_rate(&mut self, rain: f32, rate_mul: f32, dt: f32) {
         if rain > 0.0 {
             // A drizzle wets slower and never quite soaks.
             let target = 0.55 + 0.45 * rain.min(1.0);
-            let rate = (0.35 + 0.65 * rain.min(1.0)) / WET_UP_S;
+            let rate = (0.35 + 0.65 * rain.min(1.0)) * rate_mul / WET_UP_S;
             if self.wetness < target {
                 self.wetness = (self.wetness + rate * dt).min(target);
             } else {
@@ -98,7 +105,10 @@ pub(super) fn wetness_tick(
     } else {
         0.0
     };
-    wet.step(rain, time.delta_secs());
+    // MONKEY (rain types): drizzle has faint ripples; heavy and storm rain soak up to 1.6x faster.
+    let look = super::RainLook::of(&state);
+    wet.step_rate(rain, 1.0 + 0.6 * (look.w[2].max(look.storm)), time.delta_secs());
+    let rain = rain * look.ripples;
     let on = env.on.unwrap_or(cvar.0);
     let (rate, wetness, ripple) = if on {
         (

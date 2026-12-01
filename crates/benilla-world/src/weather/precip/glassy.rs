@@ -145,6 +145,8 @@ pub(super) fn push_near_drops(
     tilt: bevy::math::Quat,
     view: &NearView,
     lamps: &[ResolvedPointLight],
+    // MONKEY (rain types): drizzle droplets are thin, short and faint; heavy ones long and fat.
+    look: &super::look::RainLook,
 ) {
     let mut n = 0usize;
     for d in drops {
@@ -157,15 +159,16 @@ pub(super) fn push_near_drops(
             continue;
         }
         n += 1;
-        let alpha = smoothstep(0.25, 0.9, dist) * (1.0 - smoothstep(NEAR_R - 2.0, NEAR_R, dist));
+        let alpha = smoothstep(0.25, 0.9, dist) * (1.0 - smoothstep(NEAR_R - 2.0, NEAR_R, dist))
+            * look.alpha;
         if alpha <= 0.01 {
             continue;
         }
         let anti_vel = tilt * -d.vel.normalize_or(Vec3::NEG_Y);
         let to_cam = (-rel).normalize_or(Vec3::Z);
-        let side = to_cam.cross(anti_vel).normalize_or(view.right) * DROP_HALF_W;
+        let side = to_cam.cross(anti_vel).normalize_or(view.right) * (DROP_HALF_W * look.width);
         let head = rel;
-        let tail = rel + anti_vel * (2.0 * DROP_HALF_LEN);
+        let tail = rel + anti_vel * (2.0 * DROP_HALF_LEN * look.len);
         let light = glint_at(d.pos, view.sky_glint, lamps);
         let c = (view.tint + light * 0.25).min(Vec3::splat(1.0));
         // Perimeter order (bl, br, tr, tl): the head at v = 1, the blurred tail at v = 0.

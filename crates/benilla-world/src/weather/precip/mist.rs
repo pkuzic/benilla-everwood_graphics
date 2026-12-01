@@ -120,9 +120,30 @@ fn lerp_pair((a, b): (f32, f32), t: f32) -> f32 {
     a + (b - a) * t
 }
 
+// ===== MONKEY (rain types): the heavy-rain curtain =====
+/// The curtain lowers the rain mist's density knee by this at strength 1, multiplies its rate by
+/// `1 + this·veil`, adds this many puffs to the cap, grows the puffs by this much and leans their
+/// drift on the rain wind by this share.
+const VEIL_KNEE: f32 = 0.2;
+const VEIL_RATE: f32 = 1.5;
+const VEIL_CAP_EXTRA: f32 = 64.0;
+const VEIL_HALF: f32 = 4.0;
+const VEIL_WIND: f32 = 0.6;
+
+/// MONKEY (rain types): the rain-curtain strength this frame, 0 outside plain rain.
+fn rain_veil(weather: &WeatherState) -> f32 {
+    if weather.effect_kind != WeatherKind::Rain || spindrift(weather) || sanddrift(weather) {
+        return 0.0;
+    }
+    super::look::RainLook::of(weather).veil
+}
+
 /// MONKEY (blizzard): the node cap this frame.
 fn mist_cap(weather: &WeatherState) -> usize {
-    if spindrift(weather) {
+    let veil = rain_veil(weather);
+    if veil > 0.0 {
+        MIST_CAP + (VEIL_CAP_EXTRA * veil.min(1.0)).round() as usize
+    } else if spindrift(weather) {
         MIST_CAP + (SPIN_CAP_EXTRA * weather.snow_blizzard).round() as usize
     } else if sanddrift(weather) {
         MIST_CAP + (SAND_CAP_EXTRA * weather.sand_storm).round() as usize
@@ -220,6 +241,7 @@ pub(super) fn run_mist(
     let b = if spin { weather.snow_blizzard } else { 0.0 };
     let sb = if sand { sand_b(weather) } else { 0.0 };
     let cap = mist_cap(weather);
+    let veil = rain_veil(weather); // MONKEY (rain types)
     let rate = if sand {
         // MONKEY (storms): from a faint knee, boosted by the storm.
         ((weather.effect_density - SAND_KNEE) / (1.0 - SAND_KNEE)).max(0.0)
@@ -233,7 +255,11 @@ pub(super) fn run_mist(
             * q
             * (1.0 + SPIN_BLIZZARD_RATE * b)
     } else if weather.effect_kind != WeatherKind::Fine {
-        2.0 * (weather.effect_density - 0.5).max(0.0) * weather.density_gain() * q
+        // MONKEY (rain types): the curtain starts thinner and runs thicker.
+        2.0 * (weather.effect_density - (0.5 - VEIL_KNEE * veil.min(1.0))).max(0.0)
+            * weather.density_gain()
+            * q
+            * (1.0 + VEIL_RATE * veil)
     } else {
         0.0
     };
@@ -272,7 +298,9 @@ pub(super) fn run_mist(
             let az = MIST_AZ_BASE + (rand01(rng) - 0.5) * MIST_AZ_SCALE;
             let radius = r_base + (rand01(rng) - 0.5) * r_span;
             let rise = MIST_DIR_Z_BASE + (rand01(rng) - 0.5) * MIST_DIR_Z_SCALE;
-            let dir = yaw * (wow_azimuth_to_bevy(az) * radius + Vec3::Y * rise);
+            // MONKEY (rain types): the curtain drifts with the rain wind.
+            let dir = yaw * (wow_azimuth_to_bevy(az) * radius + Vec3::Y * rise)
+                + weather.rain_wind * (VEIL_WIND * veil.min(1.0));
             let place = yaw
                 * Vec3::new(
                     (rand01(rng) - 0.5) * MIST_EXT_XY,
@@ -350,10 +378,11 @@ pub(super) fn push_mist(
     // MONKEY (storms): sand sheets grow with the storm, come nearer and take the dust tint.
     let sand = sanddrift(weather);
     let sb = if sand { sand_b(weather) } else { 0.0 };
+    let veil = rain_veil(weather); // MONKEY (rain types)
     let half = if sand {
         MIST_HALF + (SAND_HALF_STORM - MIST_HALF) * sb
     } else {
-        MIST_HALF
+        MIST_HALF + VEIL_HALF * veil.min(1.0)
     };
     let r = cam_right * half;
     let u = cam_up * half;
@@ -362,6 +391,14 @@ pub(super) fn push_mist(
     let b = if spin { weather.snow_blizzard } else { 0.0 };
     let (alpha_near, alpha_gain) = if sand {
         (lerp_pair(SAND_ALPHA_NEAR, sb), lerp_pair(SAND_ALPHA, sb))
+    } else if veil > 0.0 {
+        // MONKEY (rain types): the curtain stays out in the distance and thins in the lulls
+        // between a storm's gusts.
+        let storm = weather.rain_thunder;
+        (
+            MIST_ALPHA_NEAR + 4.0 * veil.min(1.0),
+            1.0 - 0.2 * storm * (1.0 - weather.wind_gust),
+        )
     } else {
         (
             MIST_ALPHA_NEAR + (SPIN_ALPHA_NEAR_BLIZZARD - MIST_ALPHA_NEAR) * b,

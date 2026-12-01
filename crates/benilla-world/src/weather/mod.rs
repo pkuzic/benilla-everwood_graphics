@@ -27,7 +27,7 @@ mod wetness; // MONKEY (wet): surface wetness + the rain-ripple clock -> MonkeyF
 pub use wetness::{RainSurfaces, Wetness};
 
 /// Rain's forced-fog window, read by the effect lane's `EffectFog::Rain` row.
-pub(crate) use precip::{RAIN_FOG_END, RAIN_FOG_START};
+pub(crate) use precip::{RainLook, RAIN_FOG_END, RAIN_FOG_START};
 
 /// Wire weather types (`SMSG_WEATHER` / vmangos `WeatherType`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -150,6 +150,12 @@ pub struct WeatherState {
     /// The gusting rain wind that slants the streaks, Bevy planar yd/s.
     pub rain_wind: Vec3,
     rain_wind_model: snow::SnowWind,
+    /// MONKEY (rain types): the thunderstorm level `smoothstep(THUNDER_A - 0.02, 0.97, A)` while
+    /// rain is the effect (0 otherwise and under `WOW_STORMS=0`): lightning, fog and the rain
+    /// look read it.
+    pub rain_thunder: f32,
+    /// MONKEY (rain types): the shared wind field's gust 0..1, for the storm's rain waves.
+    pub(crate) wind_gust: f32,
     /// The lightning flash this frame, 0..1 (thunderstorm only).
     pub lightning: f32,
     /// The strike's direction (Bevy, above the horizon).
@@ -198,6 +204,8 @@ impl Default for WeatherState {
             rain_storm: 0.0,
             rain_wind: Vec3::ZERO,
             rain_wind_model: snow::SnowWind::new(),
+            rain_thunder: 0.0,
+            wind_gust: 0.5,
             lightning: 0.0,
             lightning_dir: Vec3::Y,
             thunder_seq: 0,
@@ -306,10 +314,11 @@ impl WeatherState {
         // off at `weatherDensity 0` with the other extras.
         let level = if self.effect_kind == WeatherKind::Rain && a >= storm::THUNDER_A && gain > 0.0
         {
-            snow::smoothstep(storm::THUNDER_A - 0.05, 0.9, a)
+            snow::smoothstep(storm::THUNDER_A - 0.02, 0.97, a)
         } else {
             0.0
         };
+        self.rain_thunder = level; // MONKEY (rain types)
         let struck = self.lightning_model.update(dt, level);
         self.lightning = self.lightning_model.flash;
         self.lightning_dir = self.lightning_model.dir;
@@ -326,6 +335,7 @@ impl WeatherState {
     /// blow, and the field's gust swells and eases them. Rain is capped at ~25 degrees of slant
     /// (15 yd/s against the ~32 yd/s fall).
     pub(crate) fn align_winds(&mut self, dir: Vec2, gust: f32) {
+        self.wind_gust = gust.clamp(0.0, 1.0); // MONKEY (rain types)
         let dir = Vec3::new(dir.x, 0.0, dir.y);
         if !dir.is_finite() || dir.length_squared() < 0.5 {
             return;
@@ -349,6 +359,16 @@ impl WeatherState {
     pub(crate) fn snow_storm(&self) -> f32 {
         if self.blizzard_on {
             snow::blizzard(self.snow_a)
+        } else {
+            0.0
+        }
+    }
+
+    /// MONKEY (rain types): channel A as the rain look sees it: A while rain is the effect, else
+    /// decaying 0.1/s so the grade tiers ease out over a type change. 0 under `WOW_STORMS=0`.
+    pub(crate) fn rain_grade_a(&self) -> f32 {
+        if self.storms_on {
+            self.rain_a
         } else {
             0.0
         }
