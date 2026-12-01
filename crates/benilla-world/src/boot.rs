@@ -21,6 +21,13 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
             custom_layer: |_| Some(Box::new(crate::log_ring::LogRing)),
             ..default()
         })
+        // MONKEY (pipecache): `$WOW_SYNC_PIPELINES=1` compiles each pipeline on the
+        // render thread instead of on the async pool, so the driver compiles one at a time (a
+        // diagnostic and fallback for the NVIDIA shader-compiler crash at load). Default off.
+        .set(bevy::render::RenderPlugin {
+            synchronous_pipeline_compilation: sync_pipelines_env(),
+            ..default()
+        })
         // Asset loads parse synchronously on the IO pool, and Bevy's default 4 threads saturate on
         // a dense teleport. Workers spawn at default QoS, behind any background build:
         // compute is user-interactive, IO and async compute user-initiated, and
@@ -66,6 +73,17 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
         .disable::<bevy::anti_alias::AntiAliasPlugin>()
         // No gamepad input; 1.12's bindings are keyboard/mouse.
         .disable::<bevy::gilrs::GilrsPlugin>()
+}
+
+/// MONKEY (pipecache): `$WOW_SYNC_PIPELINES=1` turns synchronous pipeline
+/// compilation on.
+pub fn sync_pipelines_env() -> bool {
+    sync_pipelines_value(std::env::var("WOW_SYNC_PIPELINES").ok().as_deref())
+}
+
+/// [`sync_pipelines_env`] on the variable's value: only `1` turns it on.
+fn sync_pipelines_value(v: Option<&str>) -> bool {
+    v.map(str::trim) == Some("1")
 }
 
 /// Logs the live task pool sizes once at startup.
@@ -137,5 +155,20 @@ mod pool_size_tests {
         assert_eq!(PoolSizes::resolve(6, None, Some("0")).compute, 4);
         assert_eq!(PoolSizes::resolve(6, None, Some("x")).compute, 4);
         assert_eq!(PoolSizes::resolve(6, Some("1"), Some("5")).compute, 1);
+    }
+}
+
+// MONKEY (pipecache): the `WOW_SYNC_PIPELINES` parse.
+#[cfg(test)]
+mod sync_pipelines_tests {
+    use super::sync_pipelines_value;
+
+    #[test]
+    fn only_one_turns_synchronous_compilation_on() {
+        assert!(sync_pipelines_value(Some("1")));
+        assert!(sync_pipelines_value(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some("2")] {
+            assert!(!sync_pipelines_value(off), "{off:?}");
+        }
     }
 }

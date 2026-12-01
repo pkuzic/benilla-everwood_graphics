@@ -45,6 +45,10 @@ alsa = { path = "third_party/alsa-0.9" }
 # wgpu-hal 27.0.4, patched so a presentation stall past wgpu-core's 1 s frame timeout is waited out
 # and not turned into a lost device (`third_party/wgpu-hal/BENILLA.md`).
 wgpu-hal = { path = "third_party/wgpu-hal" }
+# MONKEY (pipecache): bevy_render 0.18.1, patched so its PipelineCache creates every
+# render/compute pipeline with an app-set wgpu PipelineCache instead of `cache: None`, which lets
+# the client persist the Vulkan pipeline cache across launches (`third_party/bevy_render/BENILLA.md`).
+bevy_render = { path = "third_party/bevy_render" }
 
 # Dependencies at opt-level 3 in dev: at opt-level 0, avian/parry collision drops a run to <1 fps.
 [profile.dev.package."*"]

@@ -120,6 +120,8 @@ mod zone_skybox;
 
 mod game_tip;
 mod opaque2d;
+/// MONKEY (pipecache): the Vulkan pipeline cache kept on disk across launches.
+mod pipeline_disk_cache;
 /// Where "the client is going down" is observed, in `Last`; every system that persists state on the
 /// way out registers through it.
 mod shutdown;
@@ -535,6 +537,9 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // cost and the GPU's per-pass split to `benilla-config/Diagnostics/fps-journal.csv`;
     // `WOW_FPS_JOURNAL=<csv>` is the harness lever.
     .add_plugins(perf::FpsJournalPlugin)
+    // MONKEY (pipecache): every pipeline compiles through one wgpu pipeline cache,
+    // read from and saved to `benilla-config/GpuCache/` (`$WOW_PIPELINE_CACHE=0` turns it off).
+    .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
     // The game as one group on top of the engine; `game_plugins.rs` has its members, its
     // load-bearing ordering edges and the test that builds it headless.
     .add_plugins(game_plugins::GamePlugins {

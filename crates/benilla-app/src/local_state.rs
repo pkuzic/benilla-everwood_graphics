@@ -407,6 +407,13 @@ pub(crate) fn template_cache_path(realm: &str, store: &str) -> Option<PathBuf> {
     )
 }
 
+/// MONKEY (pipecache): `benilla-config/GpuCache/<key>.bin`: the Vulkan pipeline
+/// cache ([`crate::pipeline_disk_cache`]), `<key>` being wgpu's `pipeline_cache_key` (backend,
+/// vendor and device ids). Not under `cache/`, whose entries are realm names.
+pub(crate) fn pipeline_cache_path(key: &str) -> Option<PathBuf> {
+    Some(home()?.join("GpuCache").join(format!("{}.bin", file_token(key))))
+}
+
 /// `benilla-config/cache/<realm>.tsv`: the creature names an earlier build kept, which the
 /// realm's saved stores replace; [`crate::wdb`] removes it.
 pub(crate) fn retired_name_cache_path(realm: &str) -> Option<PathBuf> {
