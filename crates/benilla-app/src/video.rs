@@ -183,6 +183,8 @@ pub(crate) struct VideoConfig {
     pub(crate) sun_shafts: bool,
     // MONKEY (post): zone/day-night LUT grading at the world-to-UI boundary.
     pub(crate) color_grading: bool,
+    // MONKEY (cine grade): warm filmic grade after the zone LUT: 0 Off, 1 On, 2 Strong.
+    pub(crate) cinematic_grade: u8,
     // MONKEY (sky): the sky tier: 0 Classic, 1 Enhanced, 2 High (`sky_quality::bridge`).
     pub(crate) sky_quality: u8,
     // MONKEY (ao): screen-space contact shadows: 0 Off, 1 Low, 2 High.
@@ -481,6 +483,8 @@ impl Default for VideoConfig {
             // MONKEY (post): part of the shipped High graphics preset.
             sun_shafts: true,
             color_grading: true,
+            // MONKEY (cine grade): on by default; `WOW_CINE_GRADE` overrides per session.
+            cinematic_grade: 1,
             // MONKEY (sky): Classic until a preset or the player picks a tier.
             sky_quality: 0,
             // MONKEY (ao): opt-in; the future Graphics preset sets High = 2.
@@ -709,6 +713,8 @@ impl VideoKnobs<'_> {
             // MONKEY (post): the shafts lane is binary.
             "sunshafts" => cfg.sun_shafts = v != 0.0,
             "colorgrading" => cfg.color_grading = v != 0.0,
+            // MONKEY (cine grade): 0 Off / 1 On / 2 Strong.
+            "cinematicgrade" => cfg.cinematic_grade = v.clamp(0.0, 2.0) as u8,
             // MONKEY (sky): the sky tier, clamped to Classic..High.
             "skyquality" => cfg.sky_quality = v.clamp(0.0, 2.0) as u8,
             // MONKEY (ao): constrain UI/console writes to supported tiers.

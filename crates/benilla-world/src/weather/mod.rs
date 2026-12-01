@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use crate::dev_state::DebugState;
 
 mod precip;
+mod snow; // MONKEY (blizzard): the snow visibility curve, blizzard factor and gusting wind
 pub mod shelter; // MONKEY (rainshelter): the rain-occlusion height map the wet lane reads
 mod wetness; // MONKEY (wet): surface wetness + the rain-ripple clock -> MonkeyFrame wet0
 pub use wetness::{RainSurfaces, Wetness};
@@ -110,6 +111,22 @@ pub struct WeatherState {
     /// packet retires and every unreplayed packet is discarded (`0x67575a`). A same-type grade
     /// change does not cut; the rain thins on the ramp.
     pub(crate) cut_seq: u32,
+    // ===== MONKEY (blizzard): the modern snow look; all zero under `WOW_BLIZZARD=0` =====
+    /// `WOW_BLIZZARD` is not `0`: the snow curve, wind, near field, whiteout and overlay run.
+    pub(crate) blizzard_on: bool,
+    /// Channel A as seen by snow: A while snow is the effect, else decaying 0.1/s (and never above
+    /// A), so the whiteout and wind fade out over a type change instead of snapping.
+    snow_a: f32,
+    /// The blizzard factor `smoothstep(0.65, 0.95, snow A)` times the `weatherDensity` extras gain.
+    pub snow_blizzard: f32,
+    /// The scene-fog whiteout weight lighting reads (the blizzard factor).
+    pub snow_whiteout: f32,
+    /// Light-snow presence `smoothstep(0.25, 0.35, snow A)` times the extras gain: the slight fog
+    /// shortening every snowfall gets.
+    pub snow_light: f32,
+    /// The gusting snow wind, Bevy planar yd/s; zero without snow.
+    pub snow_wind: Vec3,
+    snow_wind_model: snow::SnowWind,
 }
 
 /// The `weatherDensity` quality table (`0x67b870`): the spawn-rate gain `K` in `rate = K·P·grade`.
@@ -127,6 +144,13 @@ impl Default for WeatherState {
             sky_density: 0.0,
             weather_density: 3,
             cut_seq: 0,
+            blizzard_on: snow::blizzard_enabled(),
+            snow_a: 0.0,
+            snow_blizzard: 0.0,
+            snow_whiteout: 0.0,
+            snow_light: 0.0,
+            snow_wind: Vec3::ZERO,
+            snow_wind_model: snow::SnowWind::new(),
         }
     }
 }
@@ -163,7 +187,45 @@ impl WeatherState {
         let a = self.intensity.value(now);
         self.intensity_a = a;
         self.effect_density = ((a - 0.25) * (4.0 / 3.0)).max(0.0);
+        // MONKEY (blizzard): snow shows from ~0.27 (a light flurry) instead of the 0.25 knee's
+        // near-nothing; rain and sand keep the reference curve.
+        if self.blizzard_on && self.effect_kind == WeatherKind::Snow {
+            self.effect_density = snow::snow_density(a);
+        }
         self.sky_density = self.sky.value(now);
+    }
+
+    /// MONKEY (blizzard): the snow-only factors and the wind, once per frame after `resolve`.
+    fn resolve_snow(&mut self, dt: f32) {
+        if !self.blizzard_on {
+            return;
+        }
+        let a = self.intensity_a;
+        self.snow_a = if self.effect_kind == WeatherKind::Snow {
+            a
+        } else {
+            (self.snow_a - 0.1 * dt).max(0.0).min(a)
+        };
+        let gain = snow::extras_gain(self.weather_density);
+        self.snow_blizzard = snow::blizzard(self.snow_a) * gain;
+        self.snow_whiteout = self.snow_blizzard;
+        self.snow_light = snow::light(self.snow_a) * gain;
+        self.snow_wind = self.snow_wind_model.update(
+            dt,
+            snow::snow_density(self.snow_a),
+            snow::blizzard(self.snow_a),
+            self.snow_a > 0.25,
+        );
+    }
+
+    /// MONKEY (blizzard): the raw blizzard factor (no `weatherDensity` gain), for the physics that
+    /// must not change with a quality setting: the fall speed. 0 under `WOW_BLIZZARD=0`.
+    pub(crate) fn snow_storm(&self) -> f32 {
+        if self.blizzard_on {
+            snow::blizzard(self.snow_a)
+        } else {
+            0.0
+        }
     }
 
     /// The spawn-rate gain `K` for the current `weather_density`.
@@ -268,6 +330,7 @@ fn weather_tick(
         }
     }
     state.resolve(now);
+    state.resolve_snow(time.delta_secs()); // MONKEY (blizzard)
 
     // `WOW_WEATHER_DUMP=1` prints the live ramp at 1 Hz while a transition is in flight.
     if dump.is_none() {
@@ -281,11 +344,13 @@ fn weather_tick(
     {
         *next_dump = now + 1.0;
         println!(
-            "[weather] t={now:7.2}s  A={:.3}  density={:.3}  B={:.3}  bcc={:.3}",
+            "[weather] t={now:7.2}s  A={:.3}  density={:.3}  B={:.3}  bcc={:.3}  blizzard={:.3}  wind={:.1}",
             state.intensity_a,
             state.effect_density,
             state.sky_density,
             storm_blend(state.sky_density),
+            state.snow_blizzard,
+            state.snow_wind.length(),
         );
     }
 }

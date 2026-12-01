@@ -61,6 +61,41 @@ const MIST_SLOPE_3: f32 = 1.0;
 /// The follow's upward per-frame z step cap (`0x67b433`); its exact scalar order is untraced.
 const MIST_Z_STEP_CAP: f32 = 3.0;
 
+// ===== MONKEY (blizzard): snow spindrift (snow with the modern look on) =====
+/// Spindrift starts at snow density 0.3 (the reference's knee is 0.5), full rate by 1.
+const SPIN_KNEE: f32 = 0.3;
+/// The rate's blizzard gain: `1 + this·blizzard` times the reference's snow `Q`.
+const SPIN_BLIZZARD_RATE: f32 = 2.5;
+/// Extra puffs over [`MIST_CAP`] at blizzard 1: the ground drift fills in.
+const SPIN_CAP_EXTRA: f32 = 128.0;
+/// Puff floor and vertical scatter at blizzard 1 (the reference: 6 and 25): hugging the ground.
+const SPIN_FLOOR_BLIZZARD: f32 = 2.5;
+const SPIN_EXT_Z_BLIZZARD: f32 = 8.0;
+/// The puff's wind response `base + span·r`, and its own random drift, yd/s.
+const SPIN_K_BASE: f32 = 0.8;
+const SPIN_K_SPAN: f32 = 0.4;
+const SPIN_JITTER: f32 = 1.0;
+/// The near alpha ramp's start at blizzard 1 (the reference: 6 yd), and the blizzard alpha.
+const SPIN_ALPHA_NEAR_BLIZZARD: f32 = 3.0;
+const SPIN_ALPHA_BLIZZARD: f32 = 0.75;
+/// How far the puff colour leans from the fog colour toward its own brightest channel (whiter
+/// at the same brightness, so night spindrift does not glow).
+const SPIN_WHITEN: f32 = 0.6;
+
+/// MONKEY (blizzard): is this frame's mist the modern spindrift.
+fn spindrift(weather: &WeatherState) -> bool {
+    weather.blizzard_on && weather.effect_kind == WeatherKind::Snow
+}
+
+/// MONKEY (blizzard): the node cap this frame.
+fn mist_cap(weather: &WeatherState) -> usize {
+    if spindrift(weather) {
+        MIST_CAP + (SPIN_CAP_EXTRA * weather.snow_blizzard).round() as usize
+    } else {
+        MIST_CAP
+    }
+}
+
 /// One mist puff.
 struct MistNode {
     pos: Vec3,
@@ -75,6 +110,8 @@ struct MistNode {
     path: Vec<f32>,
     /// Horizontal speed in yd/s; the path index advances `speed·age/CELL`.
     planar_speed: f32,
+    /// MONKEY (blizzard): the follow height over the path ([`MIST_FLOOR`] for the reference).
+    floor: f32,
 }
 
 /// The mist pool; it spawns only above the 0.5 density knee.
@@ -107,8 +144,14 @@ fn first_invalid_group(path: &[f32]) -> Option<usize> {
 /// (`0xc62510`) with the fraction kept (`0x67b172`, `0x67b261`), so the mist holds through a
 /// hitch while the flakes thin. The ceiling, 128 at all three ctor call sites (`0x67a724`:
 /// `0x674645`, `0x677448`, `0x679149`), is a spiral guard, never a budget cap.
+#[cfg(test)]
 fn accrue(budget: f32, rate: f32, dt: f32) -> f32 {
-    (budget + rate * dt).min(MIST_CAP as f32)
+    accrue_capped(budget, rate, dt, MIST_CAP)
+}
+
+/// MONKEY (blizzard): the accumulator under the frame's node cap (`MIST_CAP` for the reference).
+fn accrue_capped(budget: f32, rate: f32, dt: f32, cap: usize) -> f32 {
+    (budget + rate * dt).min(cap as f32)
 }
 
 /// The mist's frame: accrue, spawn one node per whole unit, stream, retire. The 0.5 knee sits on
@@ -137,30 +180,58 @@ pub(super) fn run_mist(
     };
     // Sand takes the rain law here; the reference's sand mist has no 0.5 knee, no ×2 and a
     // 15/4.5 radius.
-    let rate = if weather.effect_kind != WeatherKind::Fine {
+    let spin = spindrift(weather); // MONKEY (blizzard)
+    let b = if spin { weather.snow_blizzard } else { 0.0 };
+    let cap = mist_cap(weather);
+    let rate = if spin {
+        // MONKEY (blizzard): from density 0.3, boosted by the blizzard.
+        ((weather.effect_density - SPIN_KNEE) / (1.0 - SPIN_KNEE)).max(0.0)
+            * weather.density_gain()
+            * q
+            * (1.0 + SPIN_BLIZZARD_RATE * b)
+    } else if weather.effect_kind != WeatherKind::Fine {
         2.0 * (weather.effect_density - 0.5).max(0.0) * weather.density_gain() * q
     } else {
         0.0
     };
-    mist.budget = accrue(mist.budget, rate, dt);
+    mist.budget = accrue_capped(mist.budget, rate, dt, cap);
     let yaw = wind.mist_yaw();
-    while mist.budget >= 1.0 && mist.nodes.len() < MIST_CAP {
+    let floor = MIST_FLOOR + (SPIN_FLOOR_BLIZZARD - MIST_FLOOR) * b;
+    let ext_z = MIST_EXT_Z + (SPIN_EXT_Z_BLIZZARD - MIST_EXT_Z) * b;
+    while mist.budget >= 1.0 && mist.nodes.len() < cap {
         mist.budget -= 1.0;
-        // A polar motion basis and a box scatter, both in the wind-heading frame (`0x67a990`).
-        let az = MIST_AZ_BASE + (rand01(rng) - 0.5) * MIST_AZ_SCALE;
-        let radius = r_base + (rand01(rng) - 0.5) * r_span;
-        let rise = MIST_DIR_Z_BASE + (rand01(rng) - 0.5) * MIST_DIR_Z_SCALE;
-        let dir = yaw * (wow_azimuth_to_bevy(az) * radius + Vec3::Y * rise);
-        let place = yaw
-            * Vec3::new(
+        let (dir, mut pos) = if spin {
+            // MONKEY (blizzard): carried by the snow wind, born upwind by half its travel.
+            let k = SPIN_K_BASE + SPIN_K_SPAN * rand01(rng);
+            let ja = rand01(rng) * std::f32::consts::TAU;
+            let rise = MIST_DIR_Z_BASE + (rand01(rng) - 0.5) * MIST_DIR_Z_SCALE;
+            let dir = weather.snow_wind * k
+                + Vec3::new(ja.cos(), 0.0, ja.sin()) * SPIN_JITTER
+                + Vec3::Y * rise * (1.0 - 0.7 * b);
+            let place = Vec3::new(
                 (rand01(rng) - 0.5) * MIST_EXT_XY,
-                (rand01(rng) - 0.5) * MIST_EXT_Z,
+                (rand01(rng) - 0.5) * ext_z,
                 (rand01(rng) - 0.5) * MIST_EXT_XY,
             );
-        let mut pos = cam_pos - dir * MIST_PLACE_SCALE + place;
+            let lead = dir.with_y(0.0) * (MIST_LIFE_BASE * 0.5);
+            (dir, cam_pos - lead + place)
+        } else {
+            // A polar motion basis and a box scatter, both in the wind-heading frame (`0x67a990`).
+            let az = MIST_AZ_BASE + (rand01(rng) - 0.5) * MIST_AZ_SCALE;
+            let radius = r_base + (rand01(rng) - 0.5) * r_span;
+            let rise = MIST_DIR_Z_BASE + (rand01(rng) - 0.5) * MIST_DIR_Z_SCALE;
+            let dir = yaw * (wow_azimuth_to_bevy(az) * radius + Vec3::Y * rise);
+            let place = yaw
+                * Vec3::new(
+                    (rand01(rng) - 0.5) * MIST_EXT_XY,
+                    (rand01(rng) - 0.5) * MIST_EXT_Z,
+                    (rand01(rng) - 0.5) * MIST_EXT_XY,
+                );
+            (dir, cam_pos - dir * MIST_PLACE_SCALE + place)
+        };
         // Over a building the ground is the roof (the grid is a max from above): rooms never fill.
         let ground = heights.ground_y(pos.x, pos.z, cast_plane, spatial, filter);
-        pos.y = MIST_FLOOR + pos.y.max(ground);
+        pos.y = floor + pos.y.max(ground);
         // The lookahead: bake the path's ground, then cut life at the first slope jump (a wall).
         let planar = Vec3::new(dir.x, 0.0, dir.z);
         let planar_speed = planar.length();
@@ -192,6 +263,7 @@ pub(super) fn run_mist(
             life,
             path,
             planar_speed,
+            floor,
         });
     }
     for n in &mut mist.nodes {
@@ -203,7 +275,7 @@ pub(super) fn run_mist(
         let (lo, hi) = (idx.floor() as usize, idx.ceil() as usize);
         let last = n.path.len() - 1;
         let (a, b) = (n.path[lo.min(last)], n.path[hi.min(last)]);
-        let target = a + (b - a) * idx.fract() + MIST_FLOOR;
+        let target = a + (b - a) * idx.fract() + n.floor;
         if n.pos.y < target {
             n.tail += MIST_TAIL_RISE;
             n.pos.y = (n.pos.y + MIST_Z_STEP_CAP).min(target);
@@ -221,10 +293,22 @@ pub(super) fn push_mist(
     cam_up: Vec3,
     cam_pos: Vec3,
     fog_color: [f32; 3],
+    weather: &WeatherState,
 ) {
     let r = cam_right * MIST_HALF;
     let u = cam_up * MIST_HALF;
-    for node in mist.nodes.iter().take(MIST_CAP) {
+    // MONKEY (blizzard): spindrift is whiter, comes nearer and is a little thinner per puff.
+    let spin = spindrift(weather);
+    let b = if spin { weather.snow_blizzard } else { 0.0 };
+    let alpha_near = MIST_ALPHA_NEAR + (SPIN_ALPHA_NEAR_BLIZZARD - MIST_ALPHA_NEAR) * b;
+    let alpha_gain = 1.0 + (SPIN_ALPHA_BLIZZARD - 1.0) * b;
+    let color = if spin {
+        let top = fog_color[0].max(fog_color[1]).max(fog_color[2]);
+        fog_color.map(|c| c + (top - c) * SPIN_WHITEN)
+    } else {
+        fog_color
+    };
+    for node in mist.nodes.iter() {
         // A wall-bound puff's life was cut at spawn, so this same ramp fades it before the wall.
         let trapezoid = (node.age / MIST_FADE_S).clamp(0.0, 1.0)
             * ((node.life - node.age) / MIST_FADE_S).clamp(0.0, 1.0);
@@ -236,13 +320,13 @@ pub(super) fn push_mist(
             (c + r + u, [1.0, 0.0]),
             (c - r + u, [0.0, 0.0]),
         ] {
-            let dist_a = ((corner.distance(cam_pos) - MIST_ALPHA_NEAR)
-                / (MIST_ALPHA_FAR - MIST_ALPHA_NEAR))
+            let dist_a = ((corner.distance(cam_pos) - alpha_near)
+                / (MIST_ALPHA_FAR - alpha_near))
                 .clamp(0.0, 1.0);
             out.push(crate::particles::buffer::EffectVertex {
                 pos: corner.to_array(),
                 uv,
-                color: [fog_color[0], fog_color[1], fog_color[2], dist_a * trapezoid],
+                color: [color[0], color[1], color[2], dist_a * trapezoid * alpha_gain],
             });
         }
     }

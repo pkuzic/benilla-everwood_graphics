@@ -3,6 +3,11 @@
 //! Ported from WarcraftXL (https://github.com/WarcraftXL) by iThorgrim — module wxl-retail-grading, Grading.cpp, shaders/Grading.ps.hlsl.
 //! Used with the author's permission; attribution required. Its 1024×32 BLP strip/two-bilinear-tap cube lookup becomes the equivalent hardware-trilinear
 //! lookup after upload to a 3D texture. See `THIRD-PARTY.md`.
+//!
+//! MONKEY (cine grade): our own warm filmic grade runs after the zone LUT in the same pass
+//! (CVar `cinematicGrade`, env `WOW_CINE_GRADE`). With it on, the pass runs in every zone; a zone
+//! without a MonkeyZoneGrade row takes the identity cube at strength 0. The WarcraftXL LUT path
+//! above is unchanged and keeps its attribution.
 
 use super::bloom::BloomLabel;
 use crate::video::VideoConfig;
@@ -49,6 +54,55 @@ struct GradeView {
     // x = authored strength, y = night blend, z = crossfade weight of the current pair (1 = done),
     // w = the previous pair's strength.
     control: Vec4,
+    /// MONKEY (cine grade): x = effect amount (0 off, 1 on, 1.5 strong; already storm-reduced),
+    /// y = smoothed indoor weight 0..1, z = vignette corner darkening, w = S-curve contrast.
+    cine: Vec4,
+}
+
+/// MONKEY (cine grade): how long the indoor weight takes to ramp 0 <-> 1 (seconds).
+const CINE_INDOOR_RAMP_S: f32 = 1.0;
+/// MONKEY (cine grade): indoor weight while the camera is in a WMO room that still sees an
+/// exterior group (a cloister arcade, an inn doorway): between the outdoor and interior looks.
+const CINE_INDOOR_SEES_OUT: f32 = 0.6;
+/// MONKEY (cine grade): share of the grade removed at full storm / blizzard, so snow stays cold.
+const CINE_STORM_CUT: f32 = 0.6;
+/// MONKEY (cine grade): `cinematicGrade 2` is this multiple of the level-1 effect.
+const CINE_STRONG: f32 = 1.5;
+/// MONKEY (cine grade): vignette corner darkening at amount 1 (0.2 = corners 20% darker).
+const CINE_VIGNETTE: f32 = 0.2;
+/// MONKEY (cine grade): S-curve blend outdoors / indoors at amount 1 (0 = linear, 1 = smoothstep).
+const CINE_CONTRAST_OUT: f32 = 0.26;
+const CINE_CONTRAST_IN: f32 = 0.36;
+
+/// MONKEY (cine grade): the smoothed indoor weight.
+#[derive(Resource, Default)]
+struct CineState {
+    indoor: f32,
+}
+
+/// MONKEY (cine grade): session-only A/B override `WOW_CINE_GRADE=0/1/2` (never saved).
+fn cine_env_override() -> Option<u8> {
+    static OVERRIDE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("WOW_CINE_GRADE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .map(|v| v.min(2))
+    })
+}
+
+/// MONKEY (cine grade): the uniform's `cine` row from the level, the smoothed indoor weight
+/// (linear 0..1, eased here) and the storm amount 0..1.
+fn cine_params(level: u8, indoor: f32, storm: f32) -> Vec4 {
+    let base = match level {
+        0 => return Vec4::ZERO,
+        1 => 1.0,
+        _ => CINE_STRONG,
+    };
+    let indoor = smoothstep(0.0, 1.0, indoor);
+    let amount = base * (1.0 - CINE_STORM_CUT * storm.clamp(0.0, 1.0));
+    let contrast = CINE_CONTRAST_OUT + (CINE_CONTRAST_IN - CINE_CONTRAST_OUT) * indoor;
+    Vec4::new(amount, indoor, CINE_VIGNETTE * amount, contrast * amount)
 }
 
 /// MONKEY (polish): the zone crossfade's length; a border crossing no longer snaps the grade.
@@ -106,12 +160,15 @@ impl GradeBlend {
 #[derive(Clone, Copy, ShaderType)]
 struct GradeUniform {
     control: Vec4,
+    // MONKEY (cine grade): see `GradeView::cine`.
+    cine: Vec4,
 }
 
 impl Plugin for GradingPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ExtractComponentPlugin::<GradeView>::default())
             .init_resource::<GradeBlend>()
+            .init_resource::<CineState>()
             .add_systems(Last, update_views);
         if !app.is_plugin_added::<AssetPlugin>() {
             return;
@@ -291,6 +348,10 @@ fn update_views(
     rendered: Option<Res<benilla_world::lighting::GameClock>>,
     clock: Res<Time>,
     mut blend: ResMut<GradeBlend>,
+    // MONKEY (cine grade): indoor detection and the storm amount (read-only).
+    mut cine_state: ResMut<CineState>,
+    interior: Option<Res<benilla_world::wmo_portal::CameraInteriorClaim>>,
+    weather: Option<Res<benilla_world::weather::WeatherState>>,
     cameras: Query<(Entity, &Camera, Option<&GradeView>), With<WorldCamera>>,
 ) {
     let selected = catalog.as_ref().and_then(|catalog| {
@@ -319,8 +380,24 @@ fn update_views(
     });
     blend.step(selected, clock.delta_secs(), !video.color_grading);
     let minute = rendered_minute(&time, rendered.as_deref());
+    // MONKEY (cine grade): inside a sealed room 1, a room that sees out 0.6, the open world 0;
+    // ramped linearly over CINE_INDOOR_RAMP_S and eased in `cine_params`.
+    let indoor_target = match interior.as_ref().and_then(|c| c.0) {
+        Some(claim) if claim.exterior_visible() => CINE_INDOOR_SEES_OUT,
+        Some(_) => 1.0,
+        None => 0.0,
+    };
+    let step = clock.delta_secs() / CINE_INDOOR_RAMP_S;
+    let indoor = &mut cine_state.indoor;
+    *indoor += (indoor_target - *indoor).clamp(-step, step);
+    // Channel B tops out at 0.25 (overcast); either channel at full means a full storm.
+    let storm = weather.as_ref().map_or(0.0, |w| {
+        w.effect_density.max(w.sky_density * 4.0).clamp(0.0, 1.0)
+    });
+    let level = cine_env_override().unwrap_or(video.cinematic_grade).min(2);
+    let cine = cine_params(level, cine_state.indoor, storm);
     let selected = catalog.as_ref().and_then(|catalog| {
-        if blend.current.is_none() && blend.previous.is_none() {
+        if blend.current.is_none() && blend.previous.is_none() && level == 0 {
             return None;
         }
         let pair = |p: &Option<GradePair>| {
@@ -337,10 +414,13 @@ fn update_views(
             prev_day,
             prev_night,
             control: Vec4::new(strength, night_weight(minute), blend.fade, prev_strength),
+            cine,
         })
     });
     for (entity, camera, old) in &cameras {
-        let next = (video.color_grading && camera.is_active)
+        // MONKEY (cine grade): the LUT side is already empty when colorGrading is off (the blend
+        // snaps to none), so the view exists for either half.
+        let next = camera.is_active
             .then(|| selected.clone())
             .flatten();
         match next {
@@ -461,7 +541,7 @@ fn prepare_uniforms(
     views: Query<(Entity, &GradeView, Option<&GradeUniformBuffer>)>,
 ) {
     for (entity, grade, buffer) in &views {
-        let rows = [grade.control.to_array()];
+        let rows = [grade.control.to_array(), grade.cine.to_array()];
         match buffer {
             Some(buffer) => queue.write_buffer(&buffer.0, 0, bytemuck::cast_slice(&rows)),
             None => {
@@ -616,6 +696,18 @@ mod tests {
         // Disabling snaps.
         blend.step(None, 0.0, true);
         assert!(blend.previous.is_none() && blend.current.is_none());
+    }
+
+    /// MONKEY (cine grade): off is exactly zero, strong is 1.5x, a full storm keeps 40%.
+    #[test]
+    fn cine_params_scale_with_level_and_storm() {
+        assert_eq!(cine_params(0, 1.0, 0.0), Vec4::ZERO);
+        let on = cine_params(1, 0.0, 0.0);
+        assert_eq!(on.x, 1.0);
+        assert_eq!(on.z, CINE_VIGNETTE);
+        assert!((cine_params(2, 0.0, 0.0).x - CINE_STRONG).abs() < 1e-6);
+        assert!((cine_params(1, 0.0, 1.0).x - (1.0 - CINE_STORM_CUT)).abs() < 1e-6);
+        assert!((cine_params(1, 1.0, 0.0).w - CINE_CONTRAST_IN).abs() < 1e-6);
     }
 
     #[test]

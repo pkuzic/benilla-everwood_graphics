@@ -761,6 +761,12 @@ pub(crate) const REGISTERED: &[Registered] = &[
     ours("bloom", "2", "benilla's own: HDR emissive bloom, 0 Off / 1 Low / 2 High"),
     ours("sunShafts", "1", "benilla's own: depth-occluded screen-space sun shafts"),
     ours("colorGrading", "1", "benilla's own: zone and day/night 32-cube colour grade"),
+    // MONKEY (cine grade): warm filmic grade after the zone LUT; env WOW_CINE_GRADE overrides.
+    ours(
+        "cinematicGrade",
+        "1",
+        "benilla's own: warm cinematic colour grade with indoor/outdoor variants, 0 Off / 1 On / 2 Strong",
+    ),
     // MONKEY (sky): the sky tier; the High graphics preset sets 2.
     ours(
         "skyQuality",

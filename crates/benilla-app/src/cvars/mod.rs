@@ -2231,6 +2231,9 @@ mod tests {
         // MONKEY (ao): registry and renderer agree, and the lane ships Off.
         assert_eq!(d["ambientOcclusion"], shadows.ambient_occlusion as f32);
         assert_eq!(d["ambientOcclusion"], 0.0, "ambient occlusion is opt-in");
+        // MONKEY (cine grade): registry and renderer agree; the warm grade ships On.
+        assert_eq!(d["cinematicGrade"], shadows.cinematic_grade as f32);
+        assert_eq!(d["cinematicGrade"], 1.0);
         // `lightingQuality` and MONKEY (wind) `foliageWind` deliberately are not in that census:
         // neither is a `VideoConfig` knob. The former names the rows above; its own weld is
         // `the_high_preset_is_the_registered_defaults`. The latter bridges directly to the

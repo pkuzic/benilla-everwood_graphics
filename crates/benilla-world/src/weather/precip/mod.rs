@@ -19,13 +19,15 @@ use super::{WeatherKind, WeatherState, WeatherTick};
 
 mod census;
 mod mist;
+mod near; // MONKEY (blizzard): the near-field flake layer
 mod pool;
 mod render;
 mod wind;
 use census::{census, profile};
 use mist::{push_mist, run_mist, Mist};
-use pool::{run_kind, HeightCache, Pool};
-use render::{push_flakes, push_patters, push_streaks, FlakeView};
+use near::{run_near, NearField};
+use pool::{run_kind, HeightCache, Pool, SnowDrive};
+use render::{push_flakes, push_near_flakes, push_patters, push_streaks, FlakeView};
 pub(crate) use wind::{wow_azimuth_to_bevy, WeatherWind};
 
 // ===== The reference's constants =====
@@ -157,6 +159,8 @@ pub(super) struct Precip {
     rain: Pool,
     snow: Pool,
     mist: Mist,
+    /// MONKEY (blizzard): the near-field flakes.
+    near: NearField,
     rng: u32,
 }
 
@@ -225,6 +229,7 @@ fn setup_precip(
         rain: Pool::default(),
         snow: Pool::default(),
         mist: Mist::default(),
+        near: NearField::default(),
         rng: 0x9E37_79B9,
     });
 }
@@ -274,9 +279,15 @@ fn simulate_precip(
         rain,
         snow,
         mist,
+        near,
         rng,
-        ..
     } = precip;
+    // MONKEY (blizzard): the modern snow's wind, rate and fall boosts; `None` = the 1.12 kernel.
+    let drive = weather.blizzard_on.then(|| SnowDrive {
+        wind: weather.snow_wind,
+        blizzard: weather.snow_blizzard,
+        storm: weather.snow_storm(),
+    });
 
     // A wire type change (fine included) stops emission (`0x67585d`) and cuts the pipeline.
     if weather.cut_seq != *last_cut {
@@ -298,6 +309,7 @@ fn simulate_precip(
         now,
         dt,
         cam_pos,
+        None,
     );
     run_kind(
         snow,
@@ -311,6 +323,21 @@ fn simulate_precip(
         now,
         dt,
         cam_pos,
+        drive,
+    );
+    // MONKEY (blizzard): the near field, on the snow's cast plane so the height cache is shared.
+    run_near(
+        near,
+        weather.snow_blizzard,
+        weather.snow_storm(),
+        weather.snow_wind,
+        &mut heights,
+        &spatial,
+        &filter,
+        rng,
+        dt,
+        cam_pos,
+        cam_pos.y + SNOW_Z_OFF,
     );
 
     // The 1 Hz state log, while there is weather or anything left in the pools.
@@ -323,13 +350,14 @@ fn simulate_precip(
         && time.elapsed_secs().fract() < dt
     {
         debug!(
-            "weather pools: rain {} (+{} pipe, +{} ground) snow {} (+{} pipe, +{} ground), density {:.2}",
+            "weather pools: rain {} (+{} pipe, +{} ground) snow {} (+{} pipe, +{} ground, +{} near), density {:.2}",
             rain.drops.len(),
             rain.pending_len(),
             rain.patters.len(),
             snow.drops.len(),
             snow.pending_len(),
             snow.patters.len(),
+            near.len(),
             weather.effect_density,
         );
         // Where the drops are: split along the motion heading, or the view heading when standing.
@@ -377,6 +405,7 @@ fn push_precip(
     indoors: Res<WeatherIndoors>,
     lighting: Res<WowLighting>,
     wind: Res<WeatherWind>,
+    weather: Res<WeatherState>,
     cam: Query<(Entity, &GlobalTransform, &Camera, &Projection), With<WorldCamera>>,
     mut quads: ResMut<EffectQuads>,
 ) {
@@ -445,6 +474,8 @@ fn push_precip(
             &precip.snow.patters,
             view,
         );
+        // MONKEY (blizzard): the near-field flakes ride the same draw (same texture and state).
+        push_near_flakes(&mut quads.verts, &precip.near, weather.snow_wind, view);
         quads.commit_quads(
             start,
             EffectDrawSpec {
@@ -462,6 +493,7 @@ fn push_precip(
         cam_up,
         cam_pos,
         lighting.fog_color,
+        &weather,
     );
     quads.commit_quads(
         start,

@@ -17,6 +17,9 @@ pub(super) struct Drop {
     pub(super) cell: (i32, i32),
     /// Seconds since visible, the reference's `t − f1`; a late-replayed record starts at its lag.
     pub(super) age: f32,
+    /// MONKEY (blizzard): how strongly the live snow wind carries this flake (0 = the reference's
+    /// fixed drift alone, as for rain and `WOW_BLIZZARD=0`).
+    pub(super) wind_k: f32,
 }
 
 /// A recorded drop: replays at `at` (`baseTime` plus its record offset) once its packet seals.
@@ -230,6 +233,55 @@ pub(super) fn spawn_particle(
     (origin + slab * (scatter - vel * (z_off / -vy)), vel)
 }
 
+/// MONKEY (blizzard): what the modern snow adds to one snow frame.
+#[derive(Clone, Copy)]
+pub(super) struct SnowDrive {
+    /// The live gusting wind, Bevy planar yd/s.
+    pub(super) wind: Vec3,
+    /// The blizzard factor with the `weatherDensity` extras gain: the rate boost.
+    pub(super) blizzard: f32,
+    /// The raw blizzard factor: the fall-speed boost, physics like the wind.
+    pub(super) storm: f32,
+}
+
+/// MONKEY (blizzard): the snow rate at blizzard 1 is `1 + this` times the reference's.
+pub(super) const SNOW_BLIZZARD_RATE: f32 = 3.5;
+/// MONKEY (blizzard): the fall speed at blizzard 1 is `1 + this` times the reference's, so the
+/// ~12 yd/s wind slants the flakes ~40–50° instead of near-horizontal.
+const SNOW_BLIZZARD_FALL: f32 = 0.8;
+/// MONKEY (blizzard): a flake's own flutter drift, `base + span·r` yd/s on a random heading.
+const SNOW_FLUTTER_BASE: f32 = 0.25;
+const SNOW_FLUTTER_SPAN: f32 = 0.5;
+/// MONKEY (blizzard): a flake's wind response `base + span·r`, so the field shears a little.
+const SNOW_WIND_K_BASE: f32 = 0.8;
+const SNOW_WIND_K_SPAN: f32 = 0.4;
+
+/// MONKEY (blizzard): the windy snow kernel: the reference's fall law (boosted by the storm), a
+/// small flutter drift and a wind response; the spawn backs up along the *effective* velocity
+/// (`vel + k·wind`), so flakes are born upwind and arrive spread over the box around the eye.
+/// Returns `(spawn, own velocity, wind_k)`.
+pub(super) fn spawn_snow_windy(
+    w: f32,
+    drive: &SnowDrive,
+    origin: Vec3,
+    slab: Quat,
+    r: [f32; 6],
+) -> (Vec3, Vec3, f32) {
+    let (half_xy, z_off) = spawn_box(WeatherKind::Snow);
+    let scatter = Vec3::new(
+        (r[0] - 0.5) * 2.0 * half_xy,
+        0.0,
+        (r[1] - 0.5) * 2.0 * half_xy,
+    );
+    let vy = -(SNOW_VZ_BASE + SNOW_VZ_W * w + w * r[2]) * (1.0 + SNOW_BLIZZARD_FALL * drive.storm);
+    let heading = r[4] * std::f32::consts::TAU;
+    let flutter = SNOW_FLUTTER_BASE + SNOW_FLUTTER_SPAN * r[3];
+    let vel = Vec3::new(heading.cos(), 0.0, heading.sin()) * flutter + Vec3::Y * vy;
+    let k = SNOW_WIND_K_BASE + SNOW_WIND_K_SPAN * r[5];
+    let v_eff = vel + drive.wind * k;
+    (origin + slab * (scatter - v_eff * (z_off / -vy)), vel, k)
+}
+
 /// One kind's frame: retire, record, activate sealed packets, integrate, land.
 pub(super) fn run_kind(
     pool: &mut Pool,
@@ -243,8 +295,11 @@ pub(super) fn run_kind(
     now: f32,
     dt: f32,
     cam_pos: Vec3,
+    // MONKEY (blizzard): `Some` for snow with the modern look on.
+    drive: Option<SnowDrive>,
 ) {
     let density = weather.density_for(kind);
+    let wind_now = drive.map_or(Vec3::ZERO, |d| d.wind);
     let p = match kind {
         WeatherKind::Rain => RAIN_P,
         _ => SNOW_P,
@@ -260,7 +315,11 @@ pub(super) fn run_kind(
     // ===== record =====
     // The emit gate (`0x6754a0`, `0x8015b8` = 1.0): a frame records only when its quota is over
     // 1, so below ~60 drops/s nothing spawns. `REF_FPS_GAIN` is this path's one deviation.
-    let rate = weather.density_gain() * p * density * REF_FPS_GAIN;
+    let rate = weather.density_gain()
+        * p
+        * density
+        * REF_FPS_GAIN
+        * drive.map_or(1.0, |d| 1.0 + SNOW_BLIZZARD_RATE * d.blizzard); // MONKEY (blizzard)
     let quota = rate * dt.min(DT_CAP);
     if quota > 1.0 {
         let close_age = p / PACKET_CAP as f32;
@@ -279,7 +338,16 @@ pub(super) fn run_kind(
                 rand01(rng),
                 rand01(rng),
             ];
-            let (spawn, vel) = spawn_particle(kind, w, origin, wind.slab, r);
+            // MONKEY (blizzard): the windy kernel takes a sixth draw, the wind response.
+            let (spawn, vel, wind_k) = match &drive {
+                Some(d) => spawn_snow_windy(w, d, origin, wind.slab, [
+                    r[0], r[1], r[2], r[3], r[4], rand01(rng),
+                ]),
+                None => {
+                    let (s, v) = spawn_particle(kind, w, origin, wind.slab, r);
+                    (s, v, 0.0)
+                }
+            };
             let land_y = heights.ground_y(spawn.x, spawn.z, cast_plane, spatial, filter);
             // Ground at or above the spawn kills it at birth (`0x675051`).
             if land_y >= spawn.y {
@@ -291,6 +359,7 @@ pub(super) fn run_kind(
                 land_y,
                 cell: HeightCache::key(spawn.x, spawn.z),
                 age: 0.0,
+                wind_k,
             };
             if let Some(pk) = &mut pool.open {
                 pk.count += 1;
@@ -313,7 +382,7 @@ pub(super) fn run_kind(
                 let rec = pk.records.swap_remove(i);
                 let lag = now - rec.at;
                 let mut drop = rec.drop;
-                drop.pos += drop.vel * lag;
+                drop.pos += (drop.vel + wind_now * drop.wind_k) * lag;
                 drop.age = lag;
                 let cell = HeightCache::key(drop.pos.x, drop.pos.z);
                 if cell != drop.cell {
@@ -346,7 +415,7 @@ pub(super) fn run_kind(
     let mut landed: Vec<Patter> = Vec::new();
     {
         pool.drops.retain_mut(|d| {
-            d.pos += d.vel * dt;
+            d.pos += (d.vel + wind_now * d.wind_k) * dt;
             d.age += dt;
             let cell = HeightCache::key(d.pos.x, d.pos.z);
             if cell != d.cell {
@@ -584,6 +653,7 @@ mod tests {
             land_y: -100.0,
             cell: (0, 0),
             age: 0.0,
+            wind_k: 0.0,
         };
         let mut pool = Pool {
             open: Some(Packet {
@@ -648,6 +718,7 @@ mod tests {
                                 land_y: -100.0,
                                 cell: (0, 0),
                                 age: 0.0,
+                                wind_k: 0.0,
                             },
                         });
                     }
@@ -679,6 +750,7 @@ mod tests {
                 land_y: -100.0,
                 cell: (0, 0),
                 age: 0.0,
+                wind_k: 0.0,
             };
             Pool {
                 drops: vec![d(0.0), d(40.0)],

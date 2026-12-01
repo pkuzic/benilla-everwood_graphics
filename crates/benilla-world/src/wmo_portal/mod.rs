@@ -244,6 +244,13 @@ pub struct InteriorClaim {
     pub(crate) exterior_visible: bool,
 }
 
+impl InteriorClaim {
+    /// MONKEY (cine grade): read-only view of `exterior_visible` for the app's post grade.
+    pub fn exterior_visible(&self) -> bool {
+        self.exterior_visible
+    }
+}
+
 /// Ordering handle so the `Visibility` authority runs after this frame's PVS.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WmoPvsSet;

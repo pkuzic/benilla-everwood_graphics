@@ -233,7 +233,7 @@ pub(super) fn update_time_lighting(
     let storm = weather
         .as_ref()
         .map_or(0.0, |w| crate::weather::storm_blend(w.sky_density));
-    let atmo = sampler
+    let mut atmo = sampler
         .as_ref()
         .map(|s| {
             let clear =
@@ -250,6 +250,17 @@ pub(super) fn update_time_lighting(
     let sun_dir = daynight::sun_direction(minute_f);
     let celestial_dir = daynight::celestial_sun_direction(minute_f);
 
+    // MONKEY (blizzard): snow's whiteout over the resolved atmosphere (not underwater, where the
+    // underwater param owns everything): cold blue-white fog, a whitened sky, dimmer and greyer
+    // sun and ambient. Light snow only tints. All 0 under `WOW_BLIZZARD=0`.
+    let (snow_light, whiteout) = match &weather {
+        Some(w) if !submerged.any() => (w.snow_light, w.snow_whiteout),
+        _ => (0.0, 0.0),
+    };
+    if snow_light > 0.0 || whiteout > 0.0 {
+        snow_atmosphere(&mut atmo, snow_light, whiteout, celestial_dir.y);
+    }
+
     // Elwynn commits 125/500 clear and −139/278 at full storm (`0x6cee30`): the negative start is
     // the near veil, and the short storm end whites out the middle distance.
     let (fog_start, fog_end) = if fog_setting.modern() {
@@ -258,6 +269,8 @@ pub(super) fn update_time_lighting(
     } else {
         scene_fog(atmo.fog_end, atmo.fog_start_frac, view.farclip)
     };
+    // MONKEY (blizzard): the snow fog window, before the interior crossfade stages it.
+    let (fog_start, fog_end) = snow_fog(fog_start, fog_end, snow_light, whiteout);
     // The interior crossfade is its own triple; the scene fog stays untouched. Submerged, the
     // underwater param owns the fog and the ramp is bypassed, as the reference snaps it for magma
     // and slime inside an MFOG interior (`0x6cef6f`); the reference's MFOG underwater block
@@ -377,6 +390,91 @@ pub(super) fn update_time_lighting(
             fac1,
             fac2,
         );
+    }
+}
+
+// ===== MONKEY (blizzard): the snow whiteout =====
+
+/// Light snow shortens the fog window by this share.
+const SNOW_LIGHT_FOG: f32 = 0.15;
+/// The whiteout's fog window at blizzard 1, yd (only ever shortens the zone's).
+const WHITEOUT_FOG_END: f32 = 24.0; // owner: a real white-out, ~20-25 yd visibility
+const WHITEOUT_FOG_START: f32 = 0.0;
+/// The whiteout fog colour by day, in the scene's gamma space, and its night brightness floor.
+const WHITEOUT_COLOR: [f32; 3] = [0.72, 0.78, 0.86];
+const WHITEOUT_NIGHT: f32 = 0.2;
+/// How far the fog colour goes to the whiteout colour at blizzard 1, and in light snow.
+const WHITEOUT_COLOR_W: f32 = 0.97;
+const SNOW_LIGHT_COLOR_W: f32 = 0.15;
+/// Sun and specular, and ambient: dimmed by these shares at blizzard 1 (the sun a little more, so
+/// shadows soften with the overcast; the realtime shadow term itself is not touched), and all
+/// three desaturated by [`WHITEOUT_DESAT`].
+const WHITEOUT_DIM_SUN: f32 = 0.55;
+const WHITEOUT_DIM_AMBIENT: f32 = 0.3;
+const WHITEOUT_DESAT: f32 = 0.5;
+/// How far the sky bands go to the fog colour at blizzard 1, so the dome meets the white wall.
+const WHITEOUT_SKY: f32 = 0.98;
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn snow_smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The snow colours over a resolved atmosphere; `sun_y` is the celestial sun's height (night
+/// darkens the whiteout colour to [`WHITEOUT_NIGHT`] of its day value).
+fn snow_atmosphere(atmo: &mut Atmosphere, light: f32, whiteout: f32, sun_y: f32) {
+    let day = snow_smoothstep(-0.12, 0.2, sun_y);
+    let bright = WHITEOUT_NIGHT + (1.0 - WHITEOUT_NIGHT) * day;
+    let target = WHITEOUT_COLOR.map(|c| c * bright);
+    let k = SNOW_LIGHT_COLOR_W * light * (1.0 - whiteout) + WHITEOUT_COLOR_W * whiteout;
+    atmo.fog_color = mix3(atmo.fog_color, target, k);
+    for band in &mut atmo.sky {
+        *band = mix3(*band, atmo.fog_color, WHITEOUT_SKY * whiteout);
+    }
+    let grey = |c: [f32; 3], dim: f32| {
+        let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        mix3(c, [l; 3], WHITEOUT_DESAT * whiteout).map(|v| v * (1.0 - dim * whiteout))
+    };
+    atmo.ambient = grey(atmo.ambient, WHITEOUT_DIM_AMBIENT);
+    atmo.sun_diffuse = grey(atmo.sun_diffuse, WHITEOUT_DIM_SUN);
+    atmo.sun_color = grey(atmo.sun_color, WHITEOUT_DIM_SUN);
+}
+
+/// The snow fog window: light snow takes [`SNOW_LIGHT_FOG`] off both ends, the whiteout pulls the
+/// end toward [`WHITEOUT_FOG_END`] and the start toward [`WHITEOUT_FOG_START`] (from a storm's
+/// negative veil start too), never lengthening the zone's own window.
+fn snow_fog(start: f32, end: f32, light: f32, whiteout: f32) -> (f32, f32) {
+    if light <= 0.0 && whiteout <= 0.0 {
+        return (start, end);
+    }
+    let shorten = 1.0 - SNOW_LIGHT_FOG * light;
+    let (start, end) = (start * shorten, end * shorten);
+    let end = end + (end.min(WHITEOUT_FOG_END) - end) * whiteout;
+    // Both ways: a far start comes in, a storm's negative veil start rises to it.
+    let start = start + (WHITEOUT_FOG_START - start) * whiteout;
+    (start.min(end - 1.0), end)
+}
+
+#[cfg(test)]
+mod snow_tests {
+    use super::*;
+
+    #[test]
+    fn snow_fog_window() {
+        assert_eq!(snow_fog(125.0, 500.0, 0.0, 0.0), (125.0, 500.0));
+        let (s, e) = snow_fog(125.0, 500.0, 1.0, 0.0);
+        assert!((e - 425.0).abs() < 1e-3 && (s - 106.25).abs() < 1e-3);
+        let (s, e) = snow_fog(-139.0, 278.0, 1.0, 1.0);
+        assert!((e - WHITEOUT_FOG_END).abs() < 1e-3, "end {e}");
+        assert!((s - WHITEOUT_FOG_START).abs() < 1e-3, "start {s}");
     }
 }
 

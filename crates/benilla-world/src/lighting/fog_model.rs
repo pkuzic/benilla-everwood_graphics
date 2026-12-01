@@ -235,6 +235,14 @@ pub(super) fn update_fog_model(
         }
         _ => derived,
     };
+    // MONKEY (blizzard): in a whiteout there is no sun to lean the fog toward, and the far fog is
+    // the same white wall as the near.
+    let mut band = band;
+    if let Some(w) = weather.as_ref().map(|w| w.snow_whiteout).filter(|w| *w > 0.0) {
+        band.sun_strength *= 1.0 - w;
+        band.sun_rgb = mix3(band.sun_rgb, lighting.fog_color, w);
+        band.end_rgb = mix3(band.end_rgb, lighting.fog_color, w);
+    }
     let mut next = *frame;
     fill_frame(&mut next, setting.0, &lighting, &band);
     // MONKEY (leftovers): a `0x10` skybox fades the sun-fog lobe out by its weight.

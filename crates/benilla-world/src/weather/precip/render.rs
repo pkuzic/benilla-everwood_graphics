@@ -120,6 +120,71 @@ pub(super) fn push_flakes(
     }
 }
 
+/// MONKEY (blizzard): the near-field flakes, 30 px at the eye down to 6 px at
+/// [`super::near::NEAR_REACH`], faded out at the eye and the reach. With wind past
+/// [`NEAR_STRETCH_FROM`] yd/s each quad stretches along its velocity's screen-plane component, as
+/// a camera shutter would smear it, its alpha thinned so the streak keeps its brightness.
+pub(super) fn push_near_flakes(
+    out: &mut Vec<EffectVertex>,
+    near: &super::near::NearField,
+    wind: Vec3,
+    view: &FlakeView,
+) {
+    let stretch = super::super::snow::smoothstep(NEAR_STRETCH_FROM, NEAR_STRETCH_FULL, wind.length());
+    for f in near.flakes() {
+        let Some((center, vel, fade)) = near.sample(f, wind) else {
+            continue;
+        };
+        let to_flake = center - view.eye;
+        let z = to_flake.dot(view.forward);
+        if z <= 0.05 {
+            continue;
+        }
+        let d = to_flake.length();
+        let reach = super::near::NEAR_REACH;
+        let alpha = fade
+            * super::super::snow::smoothstep(0.35, 1.2, d)
+            * (1.0 - super::super::snow::smoothstep(reach - 2.0, reach, d))
+            * NEAR_ALPHA;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let px = NEAR_PX_EYE + (NEAR_PX_REACH - NEAR_PX_EYE) * (d / reach).clamp(0.0, 1.0);
+        let half = px * z * view.world_per_px;
+        // The velocity's component across the view, in world units on the flake's plane.
+        let v_perp = vel - view.forward * vel.dot(view.forward);
+        let along = v_perp.try_normalize().unwrap_or(view.up);
+        let side = along.cross(view.forward).normalize_or(view.right);
+        let half_len = half + 0.5 * v_perp.length() * NEAR_SHUTTER_S * stretch;
+        let a = along * half_len;
+        let b = side * half * 0.85;
+        let alpha = alpha * (half / half_len).sqrt();
+        // Perimeter order (bl, br, tr, tl) for the stream's quad-index pattern.
+        for (pos, uv) in [
+            (to_flake - b - a, [0.0, 1.0]),
+            (to_flake + b - a, [1.0, 1.0]),
+            (to_flake + b + a, [1.0, 0.0]),
+            (to_flake - b + a, [0.0, 0.0]),
+        ] {
+            out.push(EffectVertex {
+                pos: pos.to_array(),
+                uv,
+                color: [1.0, 1.0, 1.0, alpha],
+            });
+        }
+    }
+}
+
+/// MONKEY (blizzard): near-flake pixels (era pixels, like the far law) at the eye and the reach.
+const NEAR_PX_EYE: f32 = 30.0;
+const NEAR_PX_REACH: f32 = 6.0;
+/// MONKEY (blizzard): the near flakes' peak alpha: softer than the far ones, they are large.
+const NEAR_ALPHA: f32 = 0.85;
+/// MONKEY (blizzard): the streak smear window, seconds of travel, and the wind band it ramps in.
+const NEAR_SHUTTER_S: f32 = 0.045;
+const NEAR_STRETCH_FROM: f32 = 5.0;
+const NEAR_STRETCH_FULL: f32 = 12.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +218,7 @@ mod tests {
             land_y: -1000.0,
             cell: (0, 0),
             age,
+            wind_k: 0.0,
         }
     }
 
