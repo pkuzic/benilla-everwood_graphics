@@ -824,7 +824,11 @@ impl Plugin for TerrainPlugin {
                     .before(crate::model_forms::furnish_model_forms),
             )
             // Ungated, so the last world's art drains at character select too.
-            .add_systems(Update, scope_placement_art)
+            .add_systems(
+                Update,
+                // MONKEY (farres): both write `Placements`; the far residency first.
+                scope_placement_art.after_ignore_deferred(spawn::far::update_far_residency),
+            )
             // MONKEY (farres): `WOW_ARCH_CENSUS=<t>` also prints the far-residency counts.
             .add_systems(
                 Last,
