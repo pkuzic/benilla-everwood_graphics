@@ -10,6 +10,7 @@
 //! | `fogModel` | 0 Classic / 1 Modern | 0 | 1 | `benilla_world::lighting::FogModelSetting` |
 //! | `rainSurfaces` | 0 Off / 1 On | 1 | 1 | `benilla_world::weather::RainSurfaces` |
 //! | `monkeyCullSize` | 0 Off / 0.25..4 | 1 | not governed | `benilla_world::perf_cull` (atomics) |
+//! | `monkeyZoneFog` | 0 Off / 1 On | 1 | not governed | `benilla_world::perf_cull` (atomics) |
 
 use benilla_world::ffx_glow::SkyDither;
 use benilla_world::lighting::FogModelSetting;
@@ -71,8 +72,10 @@ pub(crate) fn on_cvar(
 /// MONKEY (perf P1): the long-view cull rows (`benilla_world::perf_cull`); each env override
 /// (`WOW_PERF_*`) still wins for the session.
 pub(crate) fn on_cvar_perf(ev: &crate::cvars::CvarChanged) {
-    if ev.key().as_str() == "monkeycullsize" {
-        benilla_world::perf_cull::set_cull_size(ev.num());
+    match ev.key().as_str() {
+        "monkeycullsize" => benilla_world::perf_cull::set_cull_size(ev.num()),
+        "monkeyzonefog" => benilla_world::perf_cull::set_zone_fog(ev.num()),
+        _ => {}
     }
 }
 

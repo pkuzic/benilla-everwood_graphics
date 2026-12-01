@@ -51,7 +51,8 @@ pub(super) fn apply_model_visibility(
         Ref<GlobalTransform>,
         &mut Visibility,
         &mut super::ShadowOccluder,
-        Option<&DoodadFade>,
+        // MONKEY (perf P1): + the unfogged marker (the fog wall skips it).
+        (Option<&DoodadFade>, Has<crate::perf_cull::Unfogged>),
         Option<&mut MeshTag>,
         Option<&mut MeshMaterial3d<WowModelMaterial>>,
         Option<&Aabb>,
@@ -81,7 +82,8 @@ pub(super) fn apply_model_visibility(
     // MONKEY (perf P1): this system holds the far clip, so it publishes the size-cull law for
     // itself, the particle gate and the retained pass's later scan (PostUpdate).
     crate::perf_cull::publish_size_law(view.farclip);
-    let gen_now = crate::model_fade::size_cull_generation();
+    let gen_now = crate::model_fade::size_cull_generation()
+        .wrapping_add(crate::perf_cull::fog_wall_generation().wrapping_mul(0x9E37_79B9));
     let law_still = *law_gen == gen_now;
     *law_gen = gen_now;
     let cam_view = cam.iter().next();
@@ -117,7 +119,7 @@ pub(super) fn apply_model_visibility(
             xf,
             mut vis,
             mut occluder,
-            fade,
+            (fade, unfogged),
             tag,
             mat,
             aabb,
@@ -160,6 +162,10 @@ pub(super) fn apply_model_visibility(
                     // The particle draw-set gate reads the same rule, so no emitter outlives its
                     // doodad past the wall.
                     crate::view::within_farclip(view.farclip, c, fwd, center, radius)
+                        // MONKEY (perf P1): a doodad wholly past the scene fog end is fog colour.
+                        && !(part.kind == ModelKind::Doodad
+                            && !unfogged
+                            && crate::perf_cull::past_fog_wall(c, fwd, center, radius))
                 }
             };
 

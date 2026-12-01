@@ -802,6 +802,14 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "1",
         "benilla's own: fade big doodads by size at long view distance, 0 Off / 0.25..4 scale (1 = default)",
     ),
+    // MONKEY (perf P1): the per-zone fog table (open zones deeper, gloomy ones closer) and the fog
+    // wall (doodads wholly past the fog end, solid fog colour, are not drawn). Default 1;
+    // `WOW_PERF_ZONE_FOG` wins.
+    ours(
+        "monkeyZoneFog",
+        "1",
+        "benilla's own: per-zone fog tuning and skipping doodads hidden in the fog, 0 Off / 1 On",
+    ),
     // MONKEY (wet): rain darkens and glosses sky-exposed surfaces and rings the water. Default 1
     // (only visible while it rains or the ground dries); the Graphics preset's High sets 1.
     ours(

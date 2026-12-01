@@ -346,6 +346,10 @@ pub(super) fn cull_cells(
             if !crate::view::within_farclip(view.farclip, cam_pos, cam_fwd, center, radius) {
                 continue;
             }
+            // MONKEY (perf P1): wholly past the scene fog end every fogged pixel is fog colour.
+            if !draw.unfogged && crate::perf_cull::past_fog_wall(cam_pos, cam_fwd, center, radius) {
+                continue;
+            }
             let sphere = bevy::camera::primitives::Sphere {
                 center: center.into(),
                 radius,
@@ -396,6 +400,13 @@ pub(super) fn cull_cells(
                 let center = draw.origin + Vec3::from(aabb.center);
                 let radius = Vec3::from(aabb.half_extents).length();
                 if !crate::view::within_farclip(view.farclip, cam_pos, cam_fwd, center, radius) {
+                    continue;
+                }
+                // MONKEY (perf P1): the fog wall, as for cells. An interior-fog set (camera
+                // in the building) is near by construction and never reaches it.
+                if !draw.unfogged
+                    && crate::perf_cull::past_fog_wall(cam_pos, cam_fwd, center, radius)
+                {
                     continue;
                 }
                 let sphere = bevy::camera::primitives::Sphere {

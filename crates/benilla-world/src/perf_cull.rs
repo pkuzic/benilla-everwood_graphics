@@ -3,6 +3,7 @@
 //! | cvar | values | default | env override (wins for the session) | what |
 //! |---|---|---|---|---|
 //! | `monkeyCullSize` | 0 off / scale 0.25..4 | 1 | `WOW_PERF_CULL_SIZE` | size-scaled fade of doodads above 7 yd ([`crate::model_fade::SizeCullLaw`]) |
+//! | `monkeyZoneFog` | 0 / 1 | 1 | `WOW_PERF_ZONE_FOG` | per-zone fog table ([`crate::lighting::zone_fog`]) and the fog wall: doodads wholly past the scene fog end (solid fog colour) are not drawn |
 //!
 //! Off is the previous behaviour exactly. The settings are process atomics written by the cvar
 //! bridge (`benilla-app` `monkey_gfx::on_cvar_perf`) and read by the systems that already own the
@@ -61,6 +62,111 @@ pub fn cull_size() -> f32 {
     }
 }
 
+/// `monkeyZoneFog` as last written; `u32::MAX` = not yet written.
+static ZONE_FOG: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn env_zone_fog() -> Option<bool> {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| env_f32("WOW_PERF_ZONE_FOG").map(|v| v >= 0.5))
+}
+
+/// A `monkeyZoneFog` write; the env override, when set, wins for the session.
+pub fn set_zone_fog(v: f32) {
+    ZONE_FOG.store(u32::from(env_zone_fog().unwrap_or(v >= 0.5)), Relaxed);
+}
+
+/// The per-zone fog table and the fog wall are on (default on).
+pub fn zone_fog_on() -> bool {
+    match ZONE_FOG.load(Relaxed) {
+        u32::MAX => env_zone_fog().unwrap_or(true),
+        v => v != 0,
+    }
+}
+
+/// The doodad fog wall in yd (`f32::INFINITY` = none) and whether it is radial (Modern fog) or
+/// planar eye depth (Classic), as the shaders measure the fog; published by the light resolve.
+static FOG_WALL: AtomicU32 = AtomicU32::new(0x7f80_0000); // +inf
+static FOG_WALL_RADIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOG_WALL_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// The wall is quantised up to this step (yd), so the slow `Light.dbc` drift of the fog end does
+/// not re-walk every model part each frame. Up is conservative: a later wall draws more.
+const FOG_WALL_STEP: f32 = 8.0;
+/// Margin past the fog end: survival is exactly 0 there, this only absorbs float and one frame of
+/// a lengthening fog.
+const FOG_WALL_MARGIN: f32 = 1.02;
+
+/// Publish the scene's fog wall: `end` = the farther of the scene and interior fog ends (the
+/// camera-in-WMO crossfade can lengthen the pair the exterior sees), `None` when no wall applies
+/// (the lane is off, the dev panel disabled fog).
+pub(crate) fn publish_fog_wall(end: Option<f32>, radial: bool) {
+    let wall = wall_of(end.filter(|_| zone_fog_on()));
+    let bits = wall.to_bits();
+    let radial_changed = FOG_WALL_RADIAL.swap(radial, Relaxed) != radial;
+    if FOG_WALL.swap(bits, Relaxed) != bits || radial_changed {
+        FOG_WALL_GEN.fetch_add(1, Relaxed);
+    }
+}
+
+/// The quantised wall for a fog end (`INFINITY` = none).
+fn wall_of(end: Option<f32>) -> f32 {
+    match end {
+        Some(e) if e.is_finite() && e > 0.0 => {
+            ((e * FOG_WALL_MARGIN) / FOG_WALL_STEP).ceil() * FOG_WALL_STEP
+        }
+        _ => f32::INFINITY,
+    }
+}
+
+/// Bumped when the fog wall moves.
+pub fn fog_wall_generation() -> u32 {
+    FOG_WALL_GEN.load(Relaxed)
+}
+
+/// Whether a bounding sphere lies wholly past the fog wall, where every fogged pixel of it is the
+/// fog colour: Classic measures planar eye depth (the far-clip wall's own coordinate), Modern
+/// radial distance (`fog_hook.wgsl`). Only for fogged content: an unfogged batch (a lamp glow)
+/// must never take it.
+pub fn past_fog_wall(
+    cam_pos: bevy::math::Vec3,
+    cam_fwd: bevy::math::Vec3,
+    center: bevy::math::Vec3,
+    radius: f32,
+) -> bool {
+    past(
+        f32::from_bits(FOG_WALL.load(Relaxed)),
+        FOG_WALL_RADIAL.load(Relaxed),
+        cam_pos,
+        cam_fwd,
+        center,
+        radius,
+    )
+}
+
+fn past(
+    wall: f32,
+    radial: bool,
+    cam_pos: bevy::math::Vec3,
+    cam_fwd: bevy::math::Vec3,
+    center: bevy::math::Vec3,
+    radius: f32,
+) -> bool {
+    if !wall.is_finite() {
+        return false;
+    }
+    let d = if radial {
+        (center - cam_pos).length()
+    } else {
+        (center - cam_pos).dot(cam_fwd)
+    };
+    d - radius > wall
+}
+
+/// A model part that ignores the fog (`FogPolicy::Off`: lamp glows, some magic): it never takes
+/// the fog wall, since it stays visible past the fog end.
+#[derive(bevy::prelude::Component, Clone, Copy)]
+pub struct Unfogged;
+
 /// Publish this frame's size-cull law; called by the entity visibility authority each frame.
 pub(crate) fn publish_size_law(farclip: f32) {
     crate::model_fade::SizeCullLaw {
@@ -73,6 +179,23 @@ pub(crate) fn publish_size_law(farclip: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn past_the_wall_is_strictly_beyond_its_nearest_point() {
+        use bevy::math::Vec3;
+        // Pure: the published atomics stay untouched (parallel tests read them).
+        let wall = wall_of(Some(500.0));
+        assert_eq!(wall, 512.0, "500 x 1.02 = 510, up to the 8 yd step");
+        let fwd = Vec3::NEG_Z;
+        let at = |d: f32, r: f32| past(wall, false, Vec3::ZERO, fwd, Vec3::new(0.0, 0.0, -d), r);
+        assert!(!at(512.0, 0.0));
+        assert!(at(513.0, 0.0));
+        assert!(!at(530.0, 20.0), "a straddler stays");
+        let aside = Vec3::new(900.0, 0.0, -100.0);
+        assert!(!past(wall, false, Vec3::ZERO, fwd, aside, 0.0), "planar: shallow is not past");
+        assert!(past(wall, true, Vec3::ZERO, fwd, aside, 0.0), "radial: it is");
+        assert!(!past(wall_of(None), true, Vec3::ZERO, fwd, aside, 0.0), "no wall");
+    }
 
     #[test]
     fn the_scale_clamps_and_small_is_off() {

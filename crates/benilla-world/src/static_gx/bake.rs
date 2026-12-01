@@ -450,6 +450,7 @@ fn bake_data(items: &[GxItem]) -> (Mesh, render::GxCellDraw) {
         sets: Vec::new(), // filled by the flush for a prop region
         killed,
         killed_rev: 0,
+        unfogged: items.iter().any(|i| i.fog_off),
     };
     (mesh, draw)
 }

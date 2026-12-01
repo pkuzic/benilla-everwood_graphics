@@ -14,6 +14,7 @@ mod global_light; // the one shared global-light storage buffer (replaces the pe
 mod monkey_frame; // MONKEY (p0 MonkeyFrame): the programme's per-frame block after the point table
 pub use monkey_frame::{FogModel, MonkeyFrame, MAX_BENDERS, MONKEY_FRAME_ROWS};
 pub mod fog_model; // MONKEY (fog): the Modern fog model's CPU half (MonkeyFrame fog rows)
+pub mod zone_fog; // MONKEY (perf P1): per-zone fog multipliers (cvar monkeyZoneFog)
 pub use fog_model::FogModelSetting;
 mod lava_light; // MONKEY (lava light): magma surface fixtures and their independent gain
 mod moonlight; // GFX (moonlight): the moon as an additive night light (MonkeyFrame row 16)

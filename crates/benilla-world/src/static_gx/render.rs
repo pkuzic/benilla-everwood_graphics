@@ -78,6 +78,9 @@ pub(crate) struct GxCellDraw {
     pub killed: Vec<u64>,
     /// Bumped on every bitmap change; the render side re-syncs the kill column on a new one.
     pub killed_rev: u32,
+    /// MONKEY (perf P1): some item ignores the fog (`FogPolicy::Off`, a lamp glow), so the region
+    /// never takes the fog wall.
+    pub unfogged: bool,
     /// Mesh-local bounds per selection key (group or referrer set) for the cull; empty on cells.
     pub groups: Vec<(u16, Aabb)>,
     /// A prop region's distinct referrer sets, indexed like `groups`.

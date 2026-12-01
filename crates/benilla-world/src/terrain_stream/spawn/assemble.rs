@@ -670,6 +670,10 @@ pub fn spawn_model_entities(
                     mat_frozen,
                 ));
         }
+        // MONKEY (perf P1): an unfogged batch never takes the doodad fog wall.
+        if matches!(sub.fog_policy, benilla_formats::FogPolicy::Off) {
+            commands.entity(entity).insert(crate::perf_cull::Unfogged);
+        }
         // `DoodadFade` lets the fade system drive the tag; a steady interior prop never fades.
         if !steady_interior_prop {
             commands.entity(entity).insert(DoodadFade {

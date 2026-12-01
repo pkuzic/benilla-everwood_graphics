@@ -179,7 +179,14 @@ pub(super) fn update_time_lighting(
     weather: Option<Res<crate::weather::WeatherState>>,
     // MONKEY (fog): paired with the fog-model setting (Modern decouples the fog end from farclip
     // past the reference ceiling); a tuple keeps the system under Bevy's 16-parameter limit.
-    (view, fog_setting): (Res<crate::view::ViewDistance>, Res<super::FogModelSetting>),
+    // MONKEY (perf P1): + the zone (ambient runs after this resolve, so the read is ordered) and
+    // the eased per-zone fog multipliers.
+    (view, fog_setting, ambient, mut zone_fog): (
+        Res<crate::view::ViewDistance>,
+        Res<super::FogModelSetting>,
+        Option<Res<crate::ambient::AmbientState>>,
+        Local<super::zone_fog::ZoneFogState>,
+    ),
     time: Res<Time>,
     wmo_fog: Res<crate::wmo_portal::CameraWmoFog>,
     mut wmo_ramp: ResMut<WmoCrossfade>,
@@ -247,6 +254,17 @@ pub(super) fn update_time_lighting(
             }
         })
         .unwrap_or(Atmosphere::DEFAULT);
+    // MONKEY (perf P1): the per-zone fog multipliers over the sampled fog (identity without a
+    // row or with `monkeyZoneFog` 0), before the weather windows narrow it. Not underwater: the
+    // underwater param owns the fog there.
+    let zone = ambient.as_ref().and_then(|a| a.zone);
+    let zone_mul = zone_fog.step(
+        crate::perf_cull::zone_fog_on() && !submerged.any(),
+        None,
+        zone,
+        time.delta_secs(),
+    );
+    zone_mul.apply(&mut atmo, storm);
     let sun_dir = daynight::sun_direction(minute_f);
     let celestial_dir = daynight::celestial_sun_direction(minute_f);
 
@@ -363,6 +381,13 @@ pub(super) fn update_time_lighting(
         },
         cloud_glow_track: daynight::cloud_glow_track(minute_f),
     };
+    // MONKEY (perf P1): the fog wall the doodad culls read. The farther of the scene and interior
+    // ends; radial only for Modern with no interior crossfade (planar depth never exceeds radial
+    // distance, so planar is the conservative measure whenever the classic pair can apply).
+    crate::perf_cull::publish_fog_wall(
+        (!debug.lighting.disable_fog).then(|| resolved.fog_end.max(resolved.wmo_fog_end)),
+        fog_setting.modern() && wmo_ramp.t() <= 0.0,
+    );
     // Assigned only on a change: the deref marks the resource changed, and readers gate on that.
     if *lighting != resolved {
         *lighting = resolved;
