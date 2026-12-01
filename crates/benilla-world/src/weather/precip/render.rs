@@ -10,10 +10,21 @@ use crate::particles::buffer::EffectVertex;
 use super::pool::{Drop, Patter};
 use super::*;
 
-/// Falling-drop streaks: one fixed-size triangle per drop, tilted at the apex only.
-pub(super) fn push_streaks(out: &mut Vec<EffectVertex>, drops: &[Drop], tilt: Quat, cam: Vec3) {
+/// Falling-drop streaks: one fixed-size triangle per drop, tilted at the apex only. MONKEY
+/// (weather 4): drops nearer than `skip_r` are left to the droplet layer (`glassy`).
+pub(super) fn push_streaks(
+    out: &mut Vec<EffectVertex>,
+    drops: &[Drop],
+    tilt: Quat,
+    cam: Vec3,
+    skip_r: f32,
+) {
     let white = [1.0, 1.0, 1.0, 1.0];
+    let skip2 = skip_r * skip_r;
     for d in drops.iter().take(POOL) {
+        if skip2 > 0.0 && d.pos.distance_squared(cam) < skip2 {
+            continue;
+        }
         let anti_vel = -d.vel.normalize_or(Vec3::NEG_Y);
         let to_cam = (cam - d.pos).normalize_or(Vec3::X);
         let right = to_cam.cross(anti_vel).normalize_or(Vec3::X) * STREAK_HALF_W;

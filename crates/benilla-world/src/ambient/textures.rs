@@ -124,7 +124,7 @@ pub(super) fn fog_puff() -> Image {
 }
 
 /// A round soft dot with a bright core: embers and dust motes.
-pub(super) fn glow_dot() -> Image {
+pub(crate) fn glow_dot() -> Image {
     build(32, |u, v| {
         let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
         let r = (x * x + y * y).sqrt();
@@ -169,5 +169,54 @@ pub(super) fn leaf() -> Image {
             l = 0.7;
         }
         (l, a)
+    })
+}
+
+/// MONKEY (weather 4): the lightning ribbon: a bright narrow core in a soft wide glow across U,
+/// constant along V, so a strip of these quads reads as one continuous channel.
+pub(crate) fn bolt_streak() -> Image {
+    build(64, |u, _v| {
+        let x = (u * 2.0 - 1.0).abs();
+        let core = (-x * x * 60.0).exp();
+        let glow = (1.0 - smooth(0.0, 1.0, x)).powf(2.2);
+        (1.0, (core * 0.85 + glow * 0.35).min(1.0))
+    })
+}
+
+/// MONKEY (weather 4): a near raindrop seen in motion: a slim vertical capsule (tail up at v = 0,
+/// head down at v = 1). The grey channel fakes the glass: a bright rim, a darker refracting core
+/// whose lower half is lighter (a drop shows the scene above it upside down, so its belly holds
+/// the sky), and a specular dot near the head. Alpha: the rim is opaque, the core half clear.
+pub(crate) fn rain_droplet() -> Image {
+    build(64, |u, v| {
+        let x = (u * 2.0 - 1.0).abs();
+        // The capsule's half-width along its length: a thin tail widening into the round head.
+        let t = v.clamp(0.0, 1.0);
+        let half = 0.22 + 0.62 * smooth(0.0, 0.8, t) * (1.0 - smooth(0.9, 1.0, t) * 0.6);
+        let r = x / half.max(0.05);
+        let inside = 1.0 - smooth(0.82, 1.0, r);
+        if inside <= 0.0 {
+            return (1.0, 0.0);
+        }
+        let rim = smooth(0.55, 0.92, r);
+        let belly = smooth(0.35, 0.9, t);
+        let core = 0.32 + 0.38 * belly;
+        let spec = (1.0 - smooth(0.0, 0.16, ((u - 0.38).powi(2) + (v - 0.78).powi(2)).sqrt()))
+            * smooth(0.5, 0.75, t);
+        let l = (core + (1.0 - core) * rim * 0.85 + spec).min(1.0);
+        // The tail fades (motion blur), the head is denser.
+        let a = inside * (0.38 + 0.5 * rim + 0.4 * spec) * (0.35 + 0.65 * smooth(0.0, 0.55, t));
+        (l, a.min(1.0))
+    })
+}
+
+/// MONKEY (weather 4): a thin ripple ring for rain splashes on the ground.
+pub(crate) fn ripple_ring() -> Image {
+    build(64, |u, v| {
+        let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+        let r = (x * x + y * y).sqrt();
+        let ring = (1.0 - smooth(0.0, 0.12, (r - 0.82).abs())) * (1.0 - smooth(0.95, 1.0, r));
+        let inner = (1.0 - smooth(0.0, 0.1, (r - 0.55).abs())) * 0.35;
+        (1.0, (ring + inner).min(1.0))
     })
 }

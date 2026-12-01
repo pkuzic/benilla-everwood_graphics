@@ -18,6 +18,8 @@ use crate::dev_state::DebugState;
 mod precip;
 mod snow; // MONKEY (blizzard): the snow visibility curve, blizzard factor and gusting wind
 mod storm; // MONKEY (storms): sandstorm + thunderstorm factors, storm winds, lightning
+mod bolt; // MONKEY (weather 4): the visible lightning bolt and the cloud glow
+pub use bolt::LightningGlow;
 pub mod shelter; // MONKEY (rainshelter): the rain-occlusion height map the wet lane reads
 mod wetness; // MONKEY (wet): surface wetness + the rain-ripple clock -> MonkeyFrame wet0
 pub use wetness::{RainSurfaces, Wetness};
@@ -153,6 +155,9 @@ pub struct WeatherState {
     /// Bumped once per thunder clap; the clap's gain 0..1 (1 = close).
     pub thunder_seq: u32,
     pub thunder_gain: f32,
+    /// MONKEY (weather 4): bumped once per strike; whether that strike was a sheet flash.
+    pub lightning_seq: u32,
+    pub lightning_sheet: bool,
     lightning_model: storm::Lightning,
     /// Rain on the camera lens, 0..1: rain outdoors, under open sky, eye not under water. Written
     /// by the precip gate after the interior pass.
@@ -195,6 +200,8 @@ impl Default for WeatherState {
             lightning_dir: Vec3::Y,
             thunder_seq: 0,
             thunder_gain: 0.0,
+            lightning_seq: 0,
+            lightning_sheet: false,
             lightning_model: storm::Lightning::new(),
             lens_rain: 0.0,
         }
@@ -306,6 +313,8 @@ impl WeatherState {
         self.lightning_dir = self.lightning_model.dir;
         self.thunder_seq = self.lightning_model.thunder_seq;
         self.thunder_gain = self.lightning_model.thunder_gain;
+        self.lightning_seq = self.lightning_model.strike_seq;
+        self.lightning_sheet = self.lightning_model.last_sheet;
         struck
     }
 
@@ -490,6 +499,7 @@ impl Plugin for WeatherPlugin {
                     .after(crate::schedule::WorldStage::Present),
             );
         precip::register(app);
+        bolt::register(app); // MONKEY (weather 4)
         wetness::register(app); // MONKEY (wet)
         shelter::register(app); // MONKEY (rainshelter)
     }

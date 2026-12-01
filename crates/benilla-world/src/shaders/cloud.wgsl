@@ -7,6 +7,8 @@
 // Ported from WarcraftXL (https://github.com/WarcraftXL) by iThorgrim — module wxl-retail-clouds, Clouds.cpp.
 
 #import bevy_pbr::forward_io::VertexOutput
+// MONKEY (weather 4): the eye, for the lightning glow's direction.
+#import bevy_pbr::mesh_view_bindings::view
 #ifdef SKY_FX_CLOUDS
 #import benilla_world::sky_fx
 #endif
@@ -20,6 +22,8 @@
 struct CloudFx {
     fx: vec4<f32>,
     lit: vec4<f32>,
+    // MONKEY (weather 4): xyz = direction to the lightning glow, w = strength (0 = none).
+    flash: vec4<f32>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var<uniform> cfx: CloudFx;
 // MONKEY (polish): x = the sky clock (s, wrapped at a day), written per frame outside the material.
@@ -75,6 +79,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 #endif
+    // MONKEY (weather 4): lightning lights the cloud mass from inside around the strike: a broad
+    // soft blob, strongest in the dense cloud, every tier.
+    if (cfx.flash.w > 0.0) {
+        let dir = normalize(in.world_position.xyz - view.world_position.xyz);
+        let c = max(dot(dir, normalize(cfx.flash.xyz)), 0.0);
+        let g = cfx.flash.w * (pow(c, 4.0) * 0.75 + pow(c, 30.0) * 0.6);
+        rgb = min(rgb + vec3<f32>(0.62, 0.68, 1.0) * g * (0.45 + 0.55 * a), vec3<f32>(1.0));
+    }
 #ifdef VERTEX_COLORS
     a *= in.color.a; // the dome's rim fade (ring alphas)
 #endif

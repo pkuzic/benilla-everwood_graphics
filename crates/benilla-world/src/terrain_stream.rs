@@ -323,6 +323,25 @@ fn monkey_wmo_placement_key(uid: u32) -> PlacementKey {
     (1_u64 << 32) | u64::from(uid)
 }
 
+/// MONKEY (weather 4 leaves): a leafy tree model by its file name: "tree" in the name, and none of
+/// the bare, dead, palm, stump or building words.
+pub(crate) fn leaf_tree_path(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if !name.contains("tree") {
+        return false;
+    }
+    ![
+        "treehut", "stump", "log", "facade", "fallen", "dead", "burnt", "burned", "bare", "snow",
+        "palm", "street", "house",
+    ]
+    .iter()
+    .any(|t| name.contains(t))
+}
+
 /// Doodad and WMO placements, spawned once and refcounted across the tiles that list them.
 #[derive(Resource, Default)]
 pub(crate) struct Placements {
@@ -345,6 +364,31 @@ impl Placements {
             .values()
             .flat_map(|p| p.entities.iter().copied())
             .collect()
+    }
+
+    /// MONKEY (weather 4 leaves): every leafy M2 tree placement ([`leaf_tree_path`])
+    /// within `radius` (horizontal) of `center`, handed to `f` with its world transform and model.
+    pub(crate) fn monkey_for_each_tree(
+        &self,
+        center: Vec3,
+        radius: f32,
+        mut f: impl FnMut(&Transform, &Handle<M2Model>),
+    ) {
+        let r2 = radius * radius;
+        for p in self.by_id.values() {
+            let ModelHandle::M2(h) = &p.model else {
+                continue;
+            };
+            if p.transform.translation.xz().distance_squared(center.xz()) > r2 {
+                continue;
+            }
+            let Some(path) = h.path() else {
+                continue;
+            };
+            if leaf_tree_path(&path.path().to_string_lossy()) {
+                f(&p.transform, h);
+            }
+        }
     }
 }
 

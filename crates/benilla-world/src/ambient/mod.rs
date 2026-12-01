@@ -7,7 +7,8 @@
 //! Switches (read once): `WOW_AMBIENT=0` turns every effect off; `WOW_AMBIENT_FOG=0`,
 //! `WOW_AMBIENT_ASH=0` (ash, embers and dust), `WOW_AMBIENT_LEAVES=0` and `WOW_AMBIENT_AURORA=0`
 //! turn one off; `WOW_AMBIENT_FORCE=fog|ash|dust|leaves|aurora` (comma-separated) forces one on at
-//! full strength whatever the zone, clock or weather, for screenshots; `WOW_AMBIENT_DUMP=1` logs
+//! full strength whatever the zone, clock or weather, for screenshots (forced leaves still need
+//! trees nearby and still stop on snow, snowfall and in cold zones: MONKEY weather 4); `WOW_AMBIENT_DUMP=1` logs
 //! the state once a second ([`dump_enabled`]). The particle counts scale
 //! with the `weatherDensity` CVar through [`WeatherState::density_gain`], like the precipitation.
 //!
@@ -24,7 +25,7 @@ use crate::weather::{WeatherKind, WeatherState, WeatherTick};
 use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
 
 mod particles;
-mod textures;
+pub(crate) mod textures; // MONKEY (weather 4): the bolt and rain sprites live here too
 
 // ===== Zone ids (AreaTable top-level zones) =====
 const DUN_MOROGH: u32 = 1;
@@ -74,7 +75,20 @@ pub struct AmbientState {
     pub aurora_seed: f32,
     /// The `weatherDensity` spawn gain (0.1..1), copied for the particles.
     pub density_gain: f32,
+    /// MONKEY (weather 4): the player stands in a cold area (AreaTable flag or a named cold zone):
+    /// no falling leaves there.
+    pub cold: bool,
+    /// MONKEY (weather 4): snowfall, snow cover or a cold zone stops the leaves: the particles
+    /// clear every live leaf at once.
+    pub leaves_blocked: bool,
 }
+
+/// MONKEY (weather 4): the named cold zones (Dun Morogh, Alterac Mountains, Winterspring,
+/// Alterac Valley), as the breath puffs name them, beside the AreaTable cold flag.
+const COLD_ZONES: [u32; 4] = [DUN_MOROGH, ALTERAC_MOUNTAINS, WINTERSPRING, 2597];
+
+/// MONKEY (weather 4): snow cover above this (the `wet_a.w` lane) stops the leaves.
+const LEAF_SNOW_COVER_MAX: f32 = 0.04;
 
 /// The ambient env switches, read once at plugin build.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -289,6 +303,7 @@ fn update_ambient(
     claim: Res<CameraInteriorClaim>,
     world_time: Res<WorldTime>,
     weather: Res<WeatherState>,
+    frame: Option<Res<crate::lighting::MonkeyFrame>>,
     mut state: ResMut<AmbientState>,
 ) {
     let dt = time.delta_secs().min(0.25);
@@ -299,6 +314,12 @@ fn update_ambient(
     state.zone = match (&areas, leaf_area) {
         (Some(areas), Some(id)) => areas.0.top_zone(id),
         _ => None,
+    };
+    state.cold = match (&areas, leaf_area) {
+        (Some(areas), Some(id)) => {
+            areas.0.is_cold(id) || state.zone.is_some_and(|z| COLD_ZONES.contains(&z))
+        }
+        _ => false,
     };
     state.indoors = claim.0.is_some_and(|c| !c.exterior_visible);
     state.density_gain = weather.density_gain();
@@ -323,9 +344,14 @@ fn update_ambient(
     } else {
         (0.0, 0.0)
     };
+    // MONKEY (weather 4): no leaves while it snows, on snow cover, or in a cold zone at all;
+    // forced leaves obey this too (and the tree-density rule in the particles).
+    let snow_cover = frame.as_deref().map_or(0.0, |f| f.snow);
+    let leaf_blocked = snowing || snow_cover > LEAF_SNOW_COVER_MAX || state.cold;
+    state.leaves_blocked = leaf_blocked;
     let (mut leaves, mut palette) = if switches.leaves {
         let (l, p) = leaf_target(zone, day);
-        (l * (1.0 - 0.6 * precip) * if snowing { 0.3 } else { 1.0 }, p)
+        (l * (1.0 - 0.6 * precip), p)
     } else {
         (0.0, LeafPalette::Autumn)
     };
@@ -352,6 +378,9 @@ fn update_ambient(
             palette = LeafPalette::Autumn;
         }
     }
+    if leaf_blocked {
+        leaves = 0.0;
+    }
     if switches.force_aurora {
         aurora = 1.0;
         if seed == 0.0 {
@@ -371,7 +400,8 @@ fn update_ambient(
     snap(switches.force_fog, &mut state.fog, fog);
     snap(switches.force_ash, &mut state.ash, ash);
     snap(switches.force_dust, &mut state.dust, dust);
-    snap(switches.force_leaves, &mut state.leaves, leaves);
+    // A snow block takes the leaves away at once (a forced layer included), never by easing.
+    snap(switches.force_leaves || leaf_blocked, &mut state.leaves, leaves);
     snap(switches.force_aurora, &mut state.aurora, aurora);
     // The palette flips only while no leaves show, so a zone line never recolours live leaves.
     if state.leaves < 0.02 || switches.force_leaves {

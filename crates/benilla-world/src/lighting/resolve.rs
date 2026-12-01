@@ -513,10 +513,13 @@ const RAIN_DARK_FOG: f32 = 0.15;
 /// The lightning flash colour (gamma, cold white-blue) and how far each band goes to it at flash 1.
 const FLASH_COLOR: [f32; 3] = [0.82, 0.88, 1.0];
 const FLASH_AMBIENT: f32 = 0.75;
-const FLASH_DIFFUSE: f32 = 0.45;
-const FLASH_SKY: f32 = 0.8;
+// MONKEY (weather 4): the sun term a little stronger, so a close strike's leader visibly lights
+// the ground; the sky and cloud lifts softer, as the strike's own glow (`weather::bolt`, a blob
+// around the bolt in the sky and cloud shaders) now carries the local light.
+const FLASH_DIFFUSE: f32 = 0.55;
+const FLASH_SKY: f32 = 0.5;
 const FLASH_FOG: f32 = 0.6;
-const FLASH_CLOUD: f32 = 0.7;
+const FLASH_CLOUD: f32 = 0.45;
 /// Indoors the flash keeps `1 − this` of its weight (the interior crossfade's `t`).
 const STORM_FLASH_INDOOR_CUT: f32 = 0.85;
 

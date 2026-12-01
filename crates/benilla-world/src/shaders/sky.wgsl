@@ -34,6 +34,8 @@ struct SkyColors {
     mf_fog_d: vec4<f32>,
     // MONKEY (ambient): x = aurora strength (0 = none), y = the night's seed (0..1), zw reserved.
     aurora: vec4<f32>,
+    // MONKEY (weather 4): xyz = direction to the lightning glow, w = strength (0 = none).
+    flash: vec4<f32>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> sky: SkyColors;
 // MONKEY (polish): x = the sky clock (s, wrapped at a day), written per frame outside the material.
@@ -122,6 +124,19 @@ fn aurora_light(dir: vec3<f32>, t: f32, seed: f32) -> vec3<f32> {
     return a / (vec3<f32>(1.0) + 0.7 * a);
 }
 
+// MONKEY (weather 4): the lightning's light in the sky: a broad soft blue-white blob around the
+// strike, with a brighter heart. Gamma; zero when no strike glows.
+fn lightning_sky(dir: vec3<f32>) -> vec3<f32> {
+    let k = sky.flash.w;
+    if (k <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let c = max(dot(dir, normalize(sky.flash.xyz)), 0.0);
+    let broad = pow(c, 5.0);
+    let heart = pow(c, 48.0);
+    return vec3<f32>(0.6, 0.66, 1.0) * k * (broad * 0.5 + heart * 0.55);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -200,6 +215,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         if (sky.aurora.x > 0.0) {
             lin += aurora_light(dir, sky_clock.x, sky.aurora.y) * sky.aurora.x;
         }
+        // MONKEY (weather 4): the lightning glow.
+        lin += sky_fx::srgb_to_linear(min(lightning_sky(dir), vec3<f32>(1.0)));
         let night = sky.fx.z;
         // The pixel's size in star-grid units; derivatives stay in uniform control flow.
         let px = length(fwidth(dir)) * sky_fx::STAR_GRID * 0.5;
@@ -223,6 +240,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (sky.aurora.x > 0.0) {
         col = col + aurora_light(dir, sky_clock.x, sky.aurora.y) * sky.aurora.x;
     }
+    // MONKEY (weather 4): the lightning glow.
+    col = min(col + lightning_sky(dir), vec3<f32>(1.0));
     let rgb = fog_hook::fog_sky_horizon(
         col, sky.fog.rgb, dir, sky.mf_fog_b, sky.mf_fog_c, sky.mf_fog_d,
     );

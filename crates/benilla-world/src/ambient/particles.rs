@@ -14,6 +14,10 @@
 //! so a strength change fades particles in and out instead of popping. Nothing is simulated while
 //! a layer's share is zero.
 
+use std::collections::HashMap;
+
+use benilla_assets::{M2Model, MonkeyMpqBytes};
+use benilla_formats::ModelBlend;
 use bevy::prelude::*;
 
 use crate::lighting::WowLighting;
@@ -37,7 +41,24 @@ const EMBER_HALF: f32 = 30.0;
 const DUST_MAX: usize = 450;
 const DUST_HALF: f32 = 36.0;
 const LEAF_MAX: usize = 240;
-const LEAF_HALF: f32 = 22.0;
+// MONKEY (weather 4): the box a leaf lives in; it leaves the pool when it drifts out, never wraps
+// (a leaf belongs under its tree). Wider than the tree scan, so a far tree's leaves still show.
+const LEAF_HALF: f32 = 34.0;
+/// MONKEY (weather 4): the tree scan radius around the camera (yd) and its period (s).
+const TREE_RADIUS: f32 = 30.0;
+/// The placement search reach: a giant tree (Ashenvale's are 40+ yd tall) whose trunk stands past
+/// [`TREE_RADIUS`] still counts when its crown reaches into it.
+const TREE_SEARCH: f32 = 60.0;
+/// The most a crown counts for (yd of reach), and the highest a leaf spawns above the ground (yd).
+const REACH_MAX: f32 = 20.0;
+const SPAWN_MAX_H: f32 = 18.0;
+const TREE_SCAN_S: f32 = 0.5;
+/// The canopy cover of [`TREE_RADIUS`] (summed crown areas over the disc's area) for no leaves at
+/// all, and for the full layer: a lone small tree drops nothing, a wood or a few giants drop a lot.
+const COVER_NONE: f32 = 0.1;
+const COVER_FULL: f32 = 0.4;
+/// Leaf textures decoded per frame for their mean colour (each once per texture).
+const TEX_DECODES_PER_FRAME: usize = 2;
 
 /// The sprite textures; the stream withholds a draw until its texture loads.
 #[derive(Resource)]
@@ -95,6 +116,18 @@ struct Leaf {
     live: bool,
 }
 
+/// MONKEY (weather 4): one leafy tree near the camera, a leaf source.
+#[derive(Clone, Copy)]
+struct LeafTree {
+    /// The crown's centre (world).
+    crown: Vec3,
+    /// The crown's horizontal reach and vertical depth (yd).
+    reach: f32,
+    depth: f32,
+    /// The leaf batch's texture, the key of [`AmbientPools::tex_colors`].
+    tex: Option<AssetId<Image>>,
+}
+
 #[derive(Resource)]
 struct AmbientPools {
     fog: Vec<Puff>,
@@ -106,6 +139,19 @@ struct AmbientPools {
     /// The round-robin cursor for the ash ground refresh.
     ground_cursor: usize,
     clock: f32,
+    /// MONKEY (weather 4): the leafy trees in [`TREE_RADIUS`], rescanned every [`TREE_SCAN_S`].
+    trees: Vec<LeafTree>,
+    tree_scan_in: f32,
+    /// The eased tree-density gain on the leaf count, 0 (open field) .. 1 (forest).
+    tree_density: f32,
+    /// The mean colour of each leaf texture's opaque texels (gamma 0..1); `None` = undecodable.
+    tex_colors: HashMap<AssetId<Image>, Option<TexPalette>>,
+    /// Leaf textures waiting for their decode.
+    tex_pending: Vec<Handle<Image>>,
+    last_cam: Option<Vec3>,
+    /// The last scan's canopy cover and its census (name-matched placements, models loaded).
+    cover: f32,
+    census: (usize, usize),
 }
 
 impl Default for AmbientPools {
@@ -119,6 +165,14 @@ impl Default for AmbientPools {
             rng: 0x2545_F491,
             ground_cursor: 0,
             clock: 0.0,
+            trees: Vec::new(),
+            tree_scan_in: 0.0,
+            tree_density: 0.0,
+            tex_colors: HashMap::new(),
+            tex_pending: Vec::new(),
+            last_cam: None,
+            cover: 0.0,
+            census: (0, 0),
         }
     }
 }
@@ -191,6 +245,10 @@ fn simulate_ambient(
     heights: TerrainHeights,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     mut pools: Option<ResMut<AmbientPools>>,
+    // MONKEY (weather 4): the tree sources of the leaves and their leaf textures.
+    placements: Option<Res<crate::terrain_stream::Placements>>,
+    m2s: Res<Assets<M2Model>>,
+    mpq: Option<Res<MonkeyMpqBytes>>,
 ) {
     let Some(pools) = pools.as_deref_mut() else {
         return;
@@ -207,6 +265,47 @@ fn simulate_ambient(
     let sample = wind.as_deref().map(|w| w.sample).unwrap_or_default();
     let wdir = Vec3::new(sample.dir.x, 0.0, sample.dir.y);
     let gust = sample.gust.clamp(0.0, 1.0);
+    // MONKEY (weather 4): the leaf sources, only while the layer can show.
+    let teleported = pools
+        .last_cam
+        .is_some_and(|c| c.distance_squared(cam_pos) > 60.0 * 60.0);
+    pools.last_cam = Some(cam_pos);
+    if teleported {
+        pools.tree_scan_in = 0.0;
+        pools.leaves.iter_mut().for_each(|l| l.live = false);
+    }
+    if state.leaves > 0.0 && !state.leaves_blocked {
+        pools.tree_scan_in -= dt;
+        if pools.tree_scan_in <= 0.0 {
+            pools.tree_scan_in = TREE_SCAN_S;
+            scan_trees(pools, cam_pos, placements.as_deref(), &m2s);
+        }
+        if let Some(mpq) = mpq.as_deref() {
+            for _ in 0..TEX_DECODES_PER_FRAME {
+                let Some(h) = pools.tex_pending.pop() else { break };
+                let palette = texture_palette(mpq, &h);
+                pools.tex_colors.insert(h.id(), palette);
+            }
+        }
+        let cover = pools
+            .trees
+            .iter()
+            .map(|t| t.reach * t.reach)
+            .sum::<f32>()
+            / (TREE_RADIUS * TREE_RADIUS);
+        pools.cover = cover;
+        // A lone tree in a field is not a wood: two trees half, three or more the full count.
+        let count = ((pools.trees.len() as f32 - 1.0) / 2.0).clamp(0.0, 1.0);
+        let target = ((cover - COVER_NONE) / (COVER_FULL - COVER_NONE)).clamp(0.0, 1.0) * count;
+        if teleported {
+            pools.tree_density = target;
+        } else {
+            ease_to(&mut pools.tree_density, target, 0.5 * dt);
+        }
+    } else {
+        pools.tree_density = 0.0;
+    }
+    let tree_density = pools.tree_density;
     let AmbientPools {
         fog,
         ash,
@@ -215,6 +314,8 @@ fn simulate_ambient(
         leaves,
         rng,
         ground_cursor,
+        trees,
+        tex_colors,
         ..
     } = pools;
 
@@ -405,8 +506,16 @@ fn simulate_ambient(
     }
 
     // ===== Leaves =====
-    let leaf_active = LEAF_MAX as f32 * gain.max(0.35) * state.leaves * (0.7 + 0.6 * gust);
-    if leaf_active > 0.0 || leaves.iter().any(|l| l.live) {
+    // MONKEY (weather 4): scaled by the trees around the camera: none in an open field or a
+    // treeless town; each leaf drops from one tree's crown.
+    let leaf_active = LEAF_MAX as f32
+        * gain.max(0.35)
+        * state.leaves
+        * tree_density
+        * (0.7 + 0.6 * gust);
+    if state.leaves_blocked {
+        leaves.iter_mut().for_each(|l| l.live = false);
+    } else if leaf_active > 0.0 || leaves.iter().any(|l| l.live) {
         let push = wdir * (0.4 + 2.4 * gust);
         for (i, l) in leaves.iter_mut().enumerate() {
             let done = l.landed.is_some_and(|t| t > LEAF_REST_S);
@@ -416,18 +525,28 @@ fn simulate_ambient(
             // respawn it around the camera.
             let lost = l.live && l.landed.is_none() && (l.pos.y - cam_pos.y).abs() > 45.0;
             if !l.live || done || lost {
-                if share(leaf_active, i) <= 0.0 {
+                if share(leaf_active, i) <= 0.0 || trees.is_empty() {
                     l.live = false;
                     continue;
                 }
                 l.live = true;
-                let mut p = cam_pos
+                // MONKEY (weather 4): from a random nearby tree's crown, at crown height.
+                let t = trees[((rand01(rng) * trees.len() as f32) as usize).min(trees.len() - 1)];
+                let a = rand_range(rng, 0.0, std::f32::consts::TAU);
+                let r = t.reach * rand01(rng).sqrt();
+                let mut p = t.crown
                     + Vec3::new(
-                        rand_range(rng, -LEAF_HALF, LEAF_HALF),
-                        0.0,
-                        rand_range(rng, -LEAF_HALF, LEAF_HALF),
+                        a.cos() * r,
+                        rand_range(rng, -0.5, 0.3) * t.depth,
+                        a.sin() * r,
                     );
-                p.y = ground_at(&heights, p, cam_pos.y - 2.0) + rand_range(rng, 3.0, 13.0);
+                // A giant's crown can spread past the leaf box: pull the point inside it.
+                let lim = LEAF_HALF * 0.92;
+                p.x = p.x.clamp(cam_pos.x - lim, cam_pos.x + lim);
+                p.z = p.z.clamp(cam_pos.z - lim, cam_pos.z + lim);
+                let g = ground_at(&heights, p, p.y - 6.0);
+                // Under a tall crown the leaves start at most this high, so they reach the eye.
+                p.y = p.y.clamp(g + 1.5, g + SPAWN_MAX_H.max(1.5));
                 l.pos = p;
                 l.fall = rand_range(rng, 0.7, 1.3);
                 let a = rand_range(rng, 0.0, std::f32::consts::TAU);
@@ -445,7 +564,14 @@ fn simulate_ambient(
                 l.size = rand_range(rng, 0.22, 0.34);
                 l.age = 0.0;
                 l.landed = None;
-                let (color, game) = leaf_color(state.leaf_palette, rng);
+                let tree_color = t
+                    .tex
+                    .and_then(|id| tex_colors.get(&id).copied().flatten())
+                    .map(|p| pick_palette(&p, rng));
+                let (color, game) = match tree_color {
+                    Some(c) => (tree_leaf_color(c, rng), false),
+                    None => leaf_color(state.leaf_palette, rng),
+                };
                 l.color = color;
                 l.game_tex = game;
             }
@@ -460,10 +586,13 @@ fn simulate_ambient(
                     l.pos += (push + sway - Vec3::Y * fall) * dt;
                     l.rot = Quat::from_axis_angle(l.spin_axis, l.spin * l.age)
                         * Quat::from_rotation_y(l.yaw);
-                    if wrap(&mut l.pos.x, cam_pos.x, LEAF_HALF)
-                        | wrap(&mut l.pos.z, cam_pos.z, LEAF_HALF)
+                    // MONKEY (weather 4): out of the box it leaves the pool (no wrap: a leaf
+                    // belongs under a tree, not at the far edge).
+                    if (l.pos.x - cam_pos.x).abs() > LEAF_HALF
+                        || (l.pos.z - cam_pos.z).abs() > LEAF_HALF
                     {
-                        l.age = 0.0; // fade in again at the far edge
+                        l.live = false;
+                        continue;
                     }
                     let g = ground_at(&heights, l.pos, cam_pos.y - 40.0);
                     if l.pos.y <= g + 0.03 {
@@ -476,6 +605,239 @@ fn simulate_ambient(
             }
         }
     }
+}
+
+fn ease_to(v: &mut f32, target: f32, step: f32) {
+    *v += (target - *v).clamp(-step, step);
+}
+
+/// MONKEY (weather 4): the leafy trees within [`TREE_RADIUS`] of the camera, each with its crown
+/// box (from the model's authored bounds and the placement transform) and its leaf texture; a
+/// texture not yet colour-sampled is queued for [`texture_palette`].
+fn scan_trees(
+    pools: &mut AmbientPools,
+    cam: Vec3,
+    placements: Option<&crate::terrain_stream::Placements>,
+    m2s: &Assets<M2Model>,
+) {
+    pools.trees.clear();
+    let Some(placements) = placements else {
+        return;
+    };
+    let AmbientPools {
+        trees,
+        tex_colors,
+        tex_pending,
+        census,
+        ..
+    } = pools;
+    *census = (0, 0);
+    placements.monkey_for_each_tree(cam, TREE_SEARCH, |tf, h| {
+        census.0 += 1;
+        let Some(m) = m2s.get(h) else { return };
+        census.1 += 1;
+        let s = tf.scale.x.max(0.01);
+        // The authored box, or the bounding sphere where the box is degenerate.
+        let (lo, hi) = match &m.bounds {
+            Some(b) if b.bbox_max[2] - b.bbox_min[2] > 0.5 => (b.bbox_min, b.bbox_max),
+            Some(b) if b.sphere_radius > 0.5 => {
+                let r = b.sphere_radius;
+                ([-r * 0.6, -r * 0.6, 0.0], [r * 0.6, r * 0.6, 2.0 * r])
+            }
+            _ => {
+                log_tree_once(h, "no usable bounds");
+                return;
+            }
+        };
+        let height = (hi[2] - lo[2].max(0.0)) * s;
+        if height < 2.0 {
+            log_tree_once(h, "too small");
+            return; // a sapling or a bush-sized tree drops nothing worth drawing
+        }
+        let half = 0.5 * (hi[0] - lo[0]).max(hi[1] - lo[1]) * s;
+        let z = lo[2].max(0.0) + (hi[2] - lo[2].max(0.0)) * 0.7;
+        log_tree_once(h, &format!("leaf source, {height:.1} yd tall, crown {half:.1} yd"));
+        let crown = tf.transform_point(benilla_assets::coords::wow_to_bevy([
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            z,
+        ]));
+        let reach = (half * 0.85).clamp(1.0, REACH_MAX);
+        // Only crowns that reach into the scan disc.
+        if crown.xz().distance(cam.xz()) - reach > TREE_RADIUS {
+            return;
+        }
+        let tex = leaf_texture(m);
+        if let Some(t) = &tex {
+            if !tex_colors.contains_key(&t.id()) && !tex_pending.iter().any(|p| p.id() == t.id())
+            {
+                tex_pending.push(t.clone());
+            }
+        }
+        trees.push(LeafTree {
+            crown,
+            reach,
+            depth: (height * 0.35).clamp(1.0, 10.0),
+            tex: tex.map(|t| t.id()),
+        });
+    });
+}
+
+/// `WOW_AMBIENT_DUMP`: each tree model's verdict, once.
+fn log_tree_once(h: &Handle<M2Model>, what: &str) {
+    if !super::dump_enabled() {
+        return;
+    }
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<AssetId<M2Model>>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.insert(h.id()) {
+        let path = h.path().map(|p| p.to_string()).unwrap_or_default();
+        info!("MONKEY leaves: tree {path}: {what}");
+    }
+}
+
+/// The model's leaf batch texture: the first alpha-tested textured batch that is not bark.
+fn leaf_texture(m: &M2Model) -> Option<Handle<Image>> {
+    m.submeshes
+        .iter()
+        .filter(|s| s.blend == ModelBlend::AlphaTest)
+        .filter_map(|s| s.texture.as_ref())
+        .find(|t| {
+            t.path().is_none_or(|p| {
+                let p = p.path().to_string_lossy().to_ascii_lowercase();
+                !p.contains("trunk") && !p.contains("bark")
+            })
+        })
+        .cloned()
+}
+
+/// A leaf texture's colours: up to three `(gamma colour, weight)` hue clusters of its opaque
+/// texels, so a two-tone canopy (Ashenvale's purple and green) drops both colours rather than
+/// their muddy mean. Unused slots weigh 0.
+type TexPalette = [([f32; 3], f32); 3];
+
+/// A colour from the palette by weight.
+fn pick_palette(p: &TexPalette, rng: &mut u32) -> [f32; 3] {
+    let total: f32 = p.iter().map(|c| c.1).sum();
+    let mut r = rand01(rng) * total.max(1e-6);
+    for (c, w) in p {
+        if r < *w {
+            return *c;
+        }
+        r -= *w;
+    }
+    p[0].0
+}
+
+/// Hue (0..1), saturation and value of a gamma colour.
+fn hsv(c: Vec3) -> (f32, f32, f32) {
+    let (mx, mn) = (c.max_element(), c.min_element());
+    let d = mx - mn;
+    let h = if d <= 1e-5 {
+        0.0
+    } else if mx == c.x {
+        ((c.y - c.z) / d).rem_euclid(6.0) / 6.0
+    } else if mx == c.y {
+        ((c.z - c.x) / d + 2.0) / 6.0
+    } else {
+        ((c.x - c.y) / d + 4.0) / 6.0
+    };
+    (h, if mx > 0.0 { d / mx } else { 0.0 }, mx)
+}
+
+/// The leaf texture's palette from its opaque texels (alpha >= 128, the alpha test's cut), read
+/// straight from the archive, as the world-art image keeps no main-world copy: texels binned by
+/// hue (12 bins; the greys in their own), the three fullest bins' means, weighted by count.
+/// `None` when the file is a `.tga`-first name, missing or undecodable.
+fn texture_palette(mpq: &MonkeyMpqBytes, h: &Handle<Image>) -> Option<TexPalette> {
+    const BINS: usize = 13; // 12 hues + grey
+    let path = h.path()?.path().to_string_lossy().replace('\\', "/");
+    let internal = match path.rsplit_once('@') {
+        Some((base, tag)) => {
+            if tag.trim_end_matches(".blp").ends_with('t') {
+                return None;
+            }
+            format!("{base}.blp")
+        }
+        None => path,
+    };
+    let bytes = mpq.read(&internal)?;
+    let (w, hgt, rgba) = benilla_formats::blp_to_rgba(&bytes).ok()?;
+    let texels = (w as usize) * (hgt as usize);
+    let step = (texels / 16384).max(1);
+    let mut sums = [Vec3::ZERO; BINS];
+    let mut counts = [0u32; BINS];
+    let mut opaque = 0u32;
+    let mut all = 0u32;
+    for pass in 0..2 {
+        for i in (0..texels).step_by(step) {
+            let Some(px) = rgba.get(i * 4..i * 4 + 4) else { break };
+            // Pass 0 takes the opaque texels; pass 1 (only when nearly none are) takes all.
+            if pass == 0 && px[3] < 128 {
+                all += 1;
+                continue;
+            }
+            if pass == 0 {
+                all += 1;
+                opaque += 1;
+            }
+            let c = Vec3::new(px[0] as f32, px[1] as f32, px[2] as f32) / 255.0;
+            let (hh, s, v) = hsv(c);
+            if v < 0.06 {
+                continue; // black matte texels carry no hue
+            }
+            let bin = if s < 0.15 {
+                BINS - 1
+            } else {
+                ((hh * 12.0) as usize).min(11)
+            };
+            sums[bin] += c;
+            counts[bin] += 1;
+        }
+        if pass == 1 || opaque as usize * 20 >= all as usize {
+            break;
+        }
+        sums = [Vec3::ZERO; BINS];
+        counts = [0u32; BINS];
+    }
+    let mut order: Vec<usize> = (0..BINS).filter(|&b| counts[b] > 0).collect();
+    order.sort_by(|a, b| counts[*b].cmp(&counts[*a]));
+    let first = *order.first()?;
+    let mut out: TexPalette = [([0.0; 3], 0.0); 3];
+    for (slot, &b) in order.iter().take(3).enumerate() {
+        // A minor cluster under 8 % of the leading one is noise (a stray texel band).
+        if slot > 0 && counts[b] * 12 < counts[first] {
+            break;
+        }
+        out[slot] = ((sums[b] / counts[b] as f32).to_array(), counts[b] as f32);
+    }
+    Some(out)
+}
+
+/// MONKEY (weather 4): a leaf from a tree whose leaf texture has colour `base`: lifted to a readable
+/// leaf value (the texture bakes its shading in), a little hue and value jitter, and a share of
+/// yellowed and browned autumn leaves.
+fn tree_leaf_color(base: [f32; 3], rng: &mut u32) -> [f32; 3] {
+    let mut c = Vec3::from(base).max(Vec3::splat(0.02));
+    c *= (0.78 / c.max_element()).clamp(1.0, 2.6);
+    let roll = rand01(rng);
+    if roll < 0.1 {
+        c = c.lerp(Vec3::new(0.92, 0.74, 0.24), rand_range(rng, 0.35, 0.6));
+    } else if roll < 0.16 {
+        c = c.lerp(Vec3::new(0.55, 0.36, 0.16), rand_range(rng, 0.4, 0.65));
+    }
+    let v = rand_range(rng, 0.82, 1.15);
+    let jitter = Vec3::new(
+        rand_range(rng, -0.05, 0.05),
+        rand_range(rng, -0.05, 0.05),
+        rand_range(rng, -0.05, 0.05),
+    );
+    ((c + jitter) * v).clamp(Vec3::ZERO, Vec3::splat(1.0)).to_array()
 }
 
 /// A landed leaf lies this long (seconds), fading over the last [`LEAF_FADE_S`].
@@ -763,13 +1125,20 @@ fn push_ambient(
 
     if super::dump_enabled() && super::dump_tick(&mut dump_acc, time.delta_secs()) {
         info!(
-            "ambient particles: live fog {} ash {} embers {} dust {} leaves {} (falling {}); {} quads pushed; game leaf texture {}",
+            "ambient particles: live fog {} ash {} embers {} dust {} leaves {} (falling {}); trees {} (named {} loaded {}) cover {:.2} density {:.2} leaf textures {} ({} coloured); {} quads pushed; game leaf texture {}",
             pools.fog.iter().filter(|p| p.live).count(),
             pools.ash.iter().filter(|m| m.live).count(),
             pools.embers.iter().filter(|m| m.live).count(),
             pools.dust.iter().filter(|m| m.live).count(),
             pools.leaves.iter().filter(|l| l.live).count(),
             pools.leaves.iter().filter(|l| l.live && l.landed.is_none()).count(),
+            pools.trees.len(),
+            pools.census.0,
+            pools.census.1,
+            pools.cover,
+            pools.tree_density,
+            pools.tex_colors.len(),
+            pools.tex_colors.values().filter(|c| c.is_some()).count(),
             (quads.verts.len() - v_start) / 4,
             if images.contains(&assets.game_leaf) { "loaded" } else { "NOT loaded" },
         );

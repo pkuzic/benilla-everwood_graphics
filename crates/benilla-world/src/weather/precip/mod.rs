@@ -18,6 +18,7 @@ use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
 use super::{WeatherKind, WeatherState, WeatherTick};
 
 mod census;
+mod glassy; // MONKEY (weather 4): near rain as water droplets, splash crowns
 mod mist;
 mod near; // MONKEY (blizzard): the near-field flake layer
 mod pool;
@@ -165,6 +166,8 @@ pub(super) struct Precip {
     near: NearField,
     /// MONKEY (storms): the blowing sand.
     sand: SandField,
+    /// MONKEY (weather 4): the live rain splash crowns.
+    crowns: Vec<glassy::Crown>,
     rng: u32,
 }
 
@@ -201,6 +204,10 @@ struct PrecipAssets {
     splash: Handle<Image>,
     flake: Handle<Image>,
     mist: Handle<Image>,
+    /// MONKEY (weather 4): the near droplet, the glint/crown dot and the ripple ring.
+    droplet: Handle<Image>,
+    dot: Handle<Image>,
+    ring: Handle<Image>,
 }
 
 fn setup_precip(
@@ -208,6 +215,7 @@ fn setup_precip(
     asset_server: Res<AssetServer>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     existing: Option<Res<Precip>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     // Spawned on the first frame with a live camera.
     if existing.is_some() || cam.single().is_err() {
@@ -228,6 +236,9 @@ fn setup_precip(
         flake: asset_server
             .load_with_settings("mpq://textures/weather/snowflake01.blp", point_sprite),
         mist: asset_server.load_with_settings("mpq://textures/weather/snowmist01.blp", effect),
+        droplet: images.add(crate::ambient::textures::rain_droplet()),
+        dot: images.add(crate::ambient::textures::glow_dot()),
+        ring: images.add(crate::ambient::textures::ripple_ring()),
     });
     commands.insert_resource(Precip {
         rain: Pool::default(),
@@ -235,6 +246,7 @@ fn setup_precip(
         mist: Mist::default(),
         near: NearField::default(),
         sand: SandField::default(),
+        crowns: Vec::new(),
         rng: 0x9E37_79B9,
     });
 }
@@ -252,6 +264,8 @@ fn simulate_precip(
     mut wind: ResMut<WeatherWind>,
     mut heights: ResMut<HeightCache>,
     mut precip: Option<ResMut<Precip>>,
+    // MONKEY (weather 4): splash crowns only under open sky.
+    shelter: Option<Res<super::shelter::ShelterGrid>>,
     mut last_cut: Local<u32>,
     // Frames since the previous census line.
     mut census_frames: Local<u32>,
@@ -286,6 +300,7 @@ fn simulate_precip(
         mist,
         near,
         sand,
+        crowns,
         rng,
     } = precip;
     // MONKEY (blizzard): the modern snow's wind, rate and fall boosts; `None` = the 1.12 kernel.
@@ -319,6 +334,16 @@ fn simulate_precip(
         // MONKEY (storms): heavy rain slants on the storm wind (zero under `WOW_STORMS=0`).
         weather.rain_wind,
     );
+    // MONKEY (weather 4): splash crowns at the new landings near the eye, medium rain and up.
+    glassy::step_crowns(crowns, dt);
+    if weather.storms_on {
+        let grade = super::snow::smoothstep(0.2, 0.7, weather.density_for(WeatherKind::Rain));
+        glassy::spawn_crowns(crowns, &rain.patters, dt, cam_pos, grade, rng, |p| {
+            1.0 - shelter.as_ref().map_or(0.0, |s| s.shelter_at(p))
+        });
+    } else {
+        crowns.clear();
+    }
     run_kind(
         snow,
         WeatherKind::Snow,
@@ -432,6 +457,9 @@ fn push_precip(
     weather: Res<WeatherState>,
     cam: Query<(Entity, &GlobalTransform, &Camera, &Projection), With<WorldCamera>>,
     mut quads: ResMut<EffectQuads>,
+    // MONKEY (weather 4): the lamps the near droplets glint with.
+    lamps: Option<Res<crate::lighting::ResolvedPointLights>>,
+    mut glints: Local<Vec<crate::particles::buffer::EffectVertex>>,
 ) {
     let (Some(precip), Some(assets)) = (precip, assets) else {
         return;
@@ -478,12 +506,72 @@ fn push_precip(
         light: None,
         clip: None,
     };
+    // MONKEY (weather 4): with the storms on, the drops near the eye draw as droplets instead.
+    let glassy_on = weather.storms_on;
+    let skip_r = if glassy_on { glassy::STREAK_SKIP_R } else { 0.0 };
     let start = quads.begin();
-    push_streaks(&mut quads.verts, &precip.rain.drops, wind.tilt, cam_pos);
+    push_streaks(&mut quads.verts, &precip.rain.drops, wind.tilt, cam_pos, skip_r);
     quads.commit_tris(
         start,
         spec(&assets.streak, EffectBlend::Mod2x, EffectFog::Rain),
     );
+    if glassy_on && (!precip.rain.drops.is_empty() || !precip.crowns.is_empty()) {
+        let fog = Vec3::from(lighting.fog_color);
+        let amb = Vec3::from(lighting.ambient);
+        let sun = Vec3::from(lighting.diffuse).clamp(Vec3::ZERO, Vec3::ONE);
+        let view = glassy::NearView {
+            eye: cam_pos,
+            right: cam_right,
+            up: cam_up,
+            tint: (fog * 0.55 + amb * 0.5 + Vec3::splat(0.08)).min(Vec3::splat(0.9)),
+            sky_glint: sun * 0.8,
+        };
+        let lamps = lamps.as_deref().map_or(&[][..], |l| l.as_slice());
+        // Only the lamps near the eye can reach a near drop.
+        let near_lamps: Vec<_> = lamps
+            .iter()
+            .filter(|l| l.position.distance(cam_pos) < l.range * 1.2 + glassy::NEAR_R)
+            .copied()
+            .collect();
+        glints.clear();
+        let start = quads.begin();
+        glassy::push_near_drops(
+            &mut quads.verts,
+            &mut glints,
+            &precip.rain.drops,
+            wind.tilt,
+            &view,
+            &near_lamps,
+        );
+        let cam_rel = |s: EffectDrawSpec| EffectDrawSpec {
+            cam_relative: true,
+            ..s
+        };
+        quads.commit_quads(
+            start,
+            cam_rel(spec(&assets.droplet, EffectBlend::Alpha, EffectFog::Off)),
+        );
+        let start = quads.begin();
+        quads.verts.extend_from_slice(&glints);
+        quads.commit_quads(
+            start,
+            cam_rel(spec(&assets.dot, EffectBlend::Add, EffectFog::Off)),
+        );
+        glints.clear();
+        let start = quads.begin();
+        let mut rings = Vec::new();
+        glassy::push_crowns(&mut quads.verts, &mut rings, &precip.crowns, &view);
+        quads.commit_quads(
+            start,
+            cam_rel(spec(&assets.dot, EffectBlend::Alpha, EffectFog::Off)),
+        );
+        let start = quads.begin();
+        quads.verts.extend_from_slice(&rings);
+        quads.commit_quads(
+            start,
+            cam_rel(spec(&assets.ring, EffectBlend::Alpha, EffectFog::Off)),
+        );
+    }
     let start = quads.begin();
     push_patters(&mut quads.verts, &precip.rain.patters, cam_right, cam_up);
     quads.commit_tris(

@@ -11,6 +11,11 @@
 //!
 //! `WOW_STORMS=0` turns all of it off (today's look exactly); `weatherDensity` scales the extras
 //! like the blizzard's (0 none, 1 half, 2 most, 3 full).
+//!
+//! MONKEY (weather 4): a close strike also draws a visible bolt (`super::bolt`) and lights the
+//! clouds around its top; a sheet flash only glows a patch of cloud low on the horizon.
+//! `WOW_LIGHTNING_FORCE=<seconds>` forces a close strike every that many seconds whatever the
+//! weather (for captures).
 
 use bevy::prelude::*;
 
@@ -86,6 +91,23 @@ const FIRST_STRIKE: (f32, f32) = (3.0, 9.0);
 /// Share of strikes that are dim sheet flashes (distant, cloud-to-cloud).
 const SHEET_SHARE: f32 = 0.35;
 
+/// MONKEY (weather 4): `WOW_LIGHTNING_FORCE` is set (the bolt then always aims into view).
+pub(super) fn forced() -> bool {
+    force_period().is_some()
+}
+
+/// MONKEY (weather 4): `WOW_LIGHTNING_FORCE=<seconds>`: a forced close strike period; read once.
+fn force_period() -> Option<f32> {
+    static P: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("WOW_LIGHTNING_FORCE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|s| *s > 0.0)
+            .map(|s| s.max(0.5))
+    })
+}
+
 /// One flicker: `start` and `dur` on the strike clock, its peak `amp`.
 #[derive(Clone, Copy)]
 struct Flicker {
@@ -112,6 +134,13 @@ pub(super) struct Lightning {
     pub(super) thunder_gain: f32,
     /// Strikes so far, for the dump.
     pub(super) strikes: u32,
+    /// MONKEY (weather 4): bumped on every strike, with whether it was a sheet flash; the bolt
+    /// layer builds a new bolt on a close one.
+    pub(super) strike_seq: u32,
+    pub(super) last_sheet: bool,
+    /// `WOW_LIGHTNING_FORCE`: the period and the countdown to the next forced strike.
+    force: Option<f32>,
+    force_in: f32,
 }
 
 impl Lightning {
@@ -131,6 +160,10 @@ impl Lightning {
             thunder_seq: 0,
             thunder_gain: 0.0,
             strikes: 0,
+            strike_seq: 0,
+            last_sheet: false,
+            force: force_period(),
+            force_in: 2.0,
         }
     }
 
@@ -164,10 +197,18 @@ impl Lightning {
                     STRIKE_GAP_CALM.1 + (STRIKE_GAP_STORM.1 - STRIKE_GAP_CALM.1) * level,
                 );
                 self.next = Some(self.range(gap));
-                struck = Some(self.strike());
+                struck = Some(self.strike(false));
             }
         } else {
             self.next = None;
+        }
+        // MONKEY (weather 4): the forced close strike, in any weather.
+        if let Some(period) = self.force {
+            self.force_in -= dt;
+            if self.force_in <= 0.0 {
+                self.force_in = period;
+                struck = Some(self.strike(true));
+            }
         }
         // The flash envelope: a 20 ms attack, then a squared decay over the flicker.
         self.clock += dt;
@@ -205,14 +246,23 @@ impl Lightning {
     }
 
     /// Schedules one strike's flickers and thunder; returns whether it is a sheet flash.
-    fn strike(&mut self) -> bool {
+    /// `close` forces a close strike (`WOW_LIGHTNING_FORCE`).
+    fn strike(&mut self, close: bool) -> bool {
         self.strikes = self.strikes.wrapping_add(1);
         self.clock = 0.0;
         self.flickers.clear();
         let az = self.rand() * std::f32::consts::TAU;
-        let el = self.range((0.25, 0.9));
+        let sheet = !close && self.rand() < SHEET_SHARE;
+        // MONKEY (weather 4): a sheet flash glows low on the horizon; a close strike's direction
+        // is the bolt layer's (it re-aims the glow at the bolt's top).
+        let el = if sheet {
+            self.range((0.04, 0.22))
+        } else {
+            self.range((0.25, 0.9))
+        };
         self.dir = Vec3::new(az.cos() * el.cos(), el.sin(), az.sin() * el.cos()).normalize();
-        let sheet = self.rand() < SHEET_SHARE;
+        self.strike_seq = self.strike_seq.wrapping_add(1);
+        self.last_sheet = sheet;
         if sheet {
             let dur = self.range((0.3, 0.6));
             let amp = self.range((0.22, 0.42));
@@ -230,8 +280,10 @@ impl Lightning {
             let n = n.min(3);
             let slot = total / n as f32;
             for i in 0..n {
+                // MONKEY (weather 4): the leader is always near full, so a close strike lights
+                // the ground hard for a frame or two.
                 let amp = if i == 0 {
-                    self.range((0.8, 1.0))
+                    self.range((0.92, 1.0))
                 } else {
                     self.range((0.45, 0.9))
                 };
