@@ -934,6 +934,22 @@ mod tests {
         let light = &src[at("fn vertex_light(")..at("// ---- the pass ----")];
         let vertex = &src[at("@vertex")..at("@fragment")];
         let fragment = &src[at("@fragment")..];
+        // GFX (forever translucency, fd1430ef8): the one sanctioned fragment-side light read is the
+        // backlit-leaf lobe, `GX_CUTOUT` only, a view-dependent term the vertex stage cannot hold
+        // (it needs the per-pixel view vector). It is cut out of the text checked below, so every
+        // OTHER read of the sun / diffuse lanes in the fragment still fails this test.
+        let fragment_owned;
+        let fragment = {
+            let t0 = fragment
+                .find("// GFX (forever): translucency")
+                .unwrap_or_else(|| panic!("the translucency block is gone (update this test)"));
+            let t1 = t0
+                + fragment[t0..]
+                    .find("#endif")
+                    .unwrap_or_else(|| panic!("the translucency block lost its #endif"));
+            fragment_owned = format!("{}{}", &fragment[..t0], &fragment[t1..]);
+            fragment_owned.as_str()
+        };
         for (lane, term) in [
             ("the exterior SH lobe", "wow_light.sh_c10_r.w + sun_dc.x"),
             ("the FFP N·L", "let ndotl = max(dot(n_lit, L), 0.0);"),

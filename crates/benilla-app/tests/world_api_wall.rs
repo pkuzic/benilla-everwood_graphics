@@ -108,6 +108,9 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("doodad_anim::register_tint", "record"),
     ("doodad_anim::scene_clocked", "record"),
     ("doodad_anim::spawn_anim_host", "record"),
+    // MONKEY (s50 gates): the ordering anchor of the exterior-cull pass; an app-side pass that hides
+    // world parts must run inside / after it exactly as the world's own liquid pass does.
+    ("exterior_cull::ExteriorCullSet", "s50 gates"),
     ("ffx_glow::FfxBackdrop", "record"),
     ("ffx_glow::FfxGlow", "record"),
     ("ffx_glow::FfxSwitches", "record"),
@@ -162,6 +165,9 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("rig_rider::RigRider", "record"),
     ("schedule::WorldLive", "record"),
     ("schedule::WorldStage", "record"),
+    // MONKEY (s50 gates): the late-binding specialization net; whoever defines a Material (the app's
+    // shadow-caster materials) registers it beside that type's MaterialPlugin, as WorldPlugins does.
+    ("spec_backfill::SpecBackfillPlugin", "bbcrash"),
     ("sky_order::Rung", "wall"),
     ("sun::SunGlare", "record"),
     ("terrain_stream::SPAWN_XY", "wall"),
