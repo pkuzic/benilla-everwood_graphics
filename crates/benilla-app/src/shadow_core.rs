@@ -780,6 +780,17 @@ pub(crate) fn collect_entity_geometry(
     mut built_parts: Option<&mut EntityHashSet>,
 ) -> (u32, u32) {
     let (mut admitted, mut rejected) = (0u32, 0u32);
+    // MONKEY (perf 1115): `WOW_PERF_SHADOW_SKIN=0` restores the inline per-part skin below. On, the
+    // loop only COUNTS each part's vertices (indices and readiness do not depend on the positions'
+    // values), reserves their slots, and the skinning runs after the loop over disjoint slices —
+    // in parallel past `PAR_SKIN_VERTS`, with one palette build per rig slot instead of per part.
+    // The per-vertex arithmetic is the same expression in the same order: bit-identical output.
+    let fast = shadow_skin_fast();
+    let skin_start = positions.len();
+    let mut skin_total = 0usize;
+    let mut jobs: Vec<SkinJob> = Vec::new();
+    let mut palette_slots: Vec<(u16, Option<usize>)> = Vec::new();
+    let mut palette_store: Vec<Vec<Mat4>> = Vec::new();
     for (entity, pick, part, global, rig_part, occluder, _material, aabb) in parts.iter() {
         if !casts_realtime_shadow(part.kind, part.blend, want_creatures, want_environment) {
             continue;
@@ -820,6 +831,55 @@ pub(crate) fn collect_entity_geometry(
             continue;
         }
         admitted += 1;
+        if fast {
+            let base = (skin_start + skin_total) as u32;
+            let (len, palette, xf) = if let Some(rig_part) = rig_part {
+                match rigs.get(rig_part.0) {
+                    Ok(rig) => {
+                        let slot = rig.slot;
+                        let idx = match palette_slots.iter().find(|(s, _)| *s == slot) {
+                            Some((_, idx)) => *idx,
+                            None => {
+                                let idx = palettes
+                                    .world_palette(slot, rig.bones() as usize)
+                                    .map(|pal| {
+                                        palette_store.push(pal);
+                                        palette_store.len() - 1
+                                    });
+                                palette_slots.push((slot, idx));
+                                idx
+                            }
+                        };
+                        match idx {
+                            Some(i) => (pick.0.positions.len(), Some(i), None),
+                            None => (0, None, None),
+                        }
+                    }
+                    Err(_) => (0, None, None),
+                }
+            } else if let Some(global) = global {
+                (pick.0.positions.len(), None, Some(*global))
+            } else {
+                (0, None, None)
+            };
+            if len != 0 {
+                skin_total += len;
+                jobs.push(SkinJob {
+                    pick,
+                    len,
+                    palette,
+                    xf,
+                });
+                let before = indices.len();
+                append_triangles(&pick.0.indices, len as u32, base, indices);
+                if indices.len() > before {
+                    if let Some(built) = built_parts.as_deref_mut() {
+                        built.insert(entity);
+                    }
+                }
+            }
+            continue;
+        }
         let base = positions.len() as u32;
         if let Some(rig_part) = rig_part {
             append_skinned(pick, rig_part, rigs, palettes, positions);
@@ -844,7 +904,102 @@ pub(crate) fn collect_entity_geometry(
             }
         }
     }
+    if fast {
+        positions.resize(skin_start + skin_total, [0.0; 3]);
+        run_skin_jobs(&jobs, &palette_store, &mut positions[skin_start..]);
+    }
     (admitted, rejected)
+}
+
+/// MONKEY (perf 1115): `WOW_PERF_SHADOW_SKIN=0` restores the inline per-part skinning.
+fn shadow_skin_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| benilla_world::perf_switch::enabled("WOW_PERF_SHADOW_SKIN"))
+}
+
+/// Vertices below which the skinning stays on the calling thread (the task fan-out costs more).
+const PAR_SKIN_VERTS: usize = 6000;
+
+/// MONKEY (perf 1115): one admitted part's vertex fill, run after the collect loop.
+struct SkinJob<'a> {
+    pick: &'a PickMesh,
+    len: usize,
+    /// Index into the per-call palette store for a rig part; `None` for a static part.
+    palette: Option<usize>,
+    xf: Option<GlobalTransform>,
+}
+
+/// Skin or transform one job's vertices into its slice: the same arithmetic as [`append_skinned`]
+/// and the static `transform_point` path, in the same order.
+fn fill_skin_job(job: &SkinJob, palettes: &[Vec<Mat4>], out: &mut [[f32; 3]]) {
+    let pick = job.pick;
+    if let Some(pi) = job.palette {
+        let palette = &palettes[pi];
+        for (index, position) in pick.0.positions.iter().enumerate() {
+            let (Some(joints), Some(weights)) =
+                (pick.0.joints.get(index), pick.0.weights.get(index))
+            else {
+                let fallback = palette
+                    .first()
+                    .map(|matrix| matrix.transform_point3(wow_to_bevy(*position)))
+                    .unwrap_or(Vec3::ZERO);
+                out[index] = fallback.to_array();
+                continue;
+            };
+            let mut skinned = Vec3::ZERO;
+            for lane in 0..4 {
+                if weights[lane] > 0.0 {
+                    if let Some(matrix) = palette.get(joints[lane] as usize) {
+                        skinned += matrix.transform_point3(wow_to_bevy(*position)) * weights[lane];
+                    }
+                }
+            }
+            out[index] = skinned.to_array();
+        }
+    } else if let Some(global) = job.xf {
+        for (slot, p) in out.iter_mut().zip(&pick.0.positions) {
+            *slot = global.transform_point(wow_to_bevy(*p)).to_array();
+        }
+    }
+}
+
+/// Fill `out` (the jobs' slots, back to back) — inline when small, else split across the compute
+/// pool by vertex count over disjoint slices.
+fn run_skin_jobs(jobs: &[SkinJob], palettes: &[Vec<Mat4>], out: &mut [[f32; 3]]) {
+    let pool = bevy::tasks::ComputeTaskPool::try_get();
+    let threads = pool.map_or(1, |p| p.thread_num().clamp(1, 8));
+    if threads < 2 || out.len() < PAR_SKIN_VERTS {
+        let mut rest = out;
+        for job in jobs {
+            let (head, tail) = rest.split_at_mut(job.len);
+            fill_skin_job(job, palettes, head);
+            rest = tail;
+        }
+        return;
+    }
+    let target = out.len() / threads + 1;
+    let mut groups: Vec<Vec<(&SkinJob, &mut [[f32; 3]])>> = vec![Vec::new()];
+    let mut acc = 0usize;
+    let mut rest = out;
+    for job in jobs {
+        let (head, tail) = rest.split_at_mut(job.len);
+        rest = tail;
+        if acc >= target {
+            groups.push(Vec::new());
+            acc = 0;
+        }
+        acc += job.len;
+        groups.last_mut().unwrap().push((job, head));
+    }
+    pool.unwrap().scope(|scope| {
+        for group in groups {
+            scope.spawn(async move {
+                for (job, slice) in group {
+                    fill_skin_job(job, palettes, slice);
+                }
+            });
+        }
+    });
 }
 
 /// The per-frame entity caster's admit law. CHARACTERS (creatures/players/mounts) are opaque +

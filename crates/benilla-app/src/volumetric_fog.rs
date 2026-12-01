@@ -462,6 +462,10 @@ impl SpecializedRenderPipeline for FogPipeline {
         if multisampled {
             defs.push("MULTISAMPLED".into());
         }
+        // MONKEY (perf 1115): `WOW_PERF_FOG_SKY=0` removes the sky fast path from the shader.
+        if benilla_world::perf_switch::enabled("WOW_PERF_FOG_SKY") {
+            defs.push("SKY_FAST".into());
+        }
         RenderPipelineDescriptor {
             label: Some("gamma_volumetric_fog".into()),
             layout: vec![self.layouts[multisampled as usize].clone()],
@@ -741,10 +745,26 @@ fn fragment(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
             let cosine = dot(ray, fog.direction_steps.xyz);
             let denom = 1.0 + g*g - 2.0*g*cosine;
             let phase = 0.07957747 * (1.0-g*g) / (denom * sqrt(denom));
-            let count = u32(fog.direction_steps.w);
+            var count = u32(fog.direction_steps.w);
+            // MONKEY (perf 1115): `WOW_PERF_FOG_SKY=0` drops SKY_FAST. A sky pixel's shaft integral
+            // is smooth along the ray (density and visibility barely vary in open air), so 16
+            // midpoint samples reproduce it to well under one 8-bit step; the sun lobe near the
+            // sun is kept (phase is still evaluated per pixel). Non-sky pixels keep the full count.
+            var skip_shafts = false;
+#ifdef SKY_FAST
+            if (z <= 0.0 && !sea_surface) {
+                count = min(count, 16u);
+                // Scatter is <= 1 (it integrates a density <= the optical-depth rate times its own
+                // transmittance), so shafts <= strength * phase: below 1/2048 nothing can show.
+                let bound = max(fog.sun_strength.r, max(fog.sun_strength.g, fog.sun_strength.b))
+                    * fog.sun_strength.w * phase;
+                skip_shafts = bound < 0.0005;
+            }
+#endif
             let step_size = (distance - 10.0) / f32(count);
             var scatter = 0.0;
             for (var light_index = 0u; light_index < lights.n_directional_lights; light_index += 1u) {
+                if (skip_shafts) { break; }
                 if ((lights.directional_lights[light_index].flags & 3u) != 3u) { continue; }
                 // MONKEY (visualfix): a sample past the cascade (beyond shadowDistance) takes the
                 // mean of this ray's covered samples, not 0: a hard 0 cut the sun lobe into rings

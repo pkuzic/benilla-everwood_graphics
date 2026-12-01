@@ -551,21 +551,46 @@ fn prepare_static_gx(
     }
 
     // Drop cache entries whose region vanished or re-baked.
-    cache
-        .cells
-        .retain(|c, gpu| gx.cells.get(c).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .wmos
-        .retain(|e, gpu| gx.wmos.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .props
-        .retain(|e, gpu| gx.props.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
+    // MONKEY (perf 1115): a region dropped because it RE-BAKED (still published, new mesh) is
+    // exempt from the assembly cap below: its previous bake was drawing, so deferring it would
+    // open a hole. Only first-time assemblies are rationed.
+    let mut rebaked_cells: Vec<(i32, i32)> = Vec::new();
+    let mut rebaked_ents: Vec<Entity> = Vec::new();
+    cache.cells.retain(|c, gpu| {
+        let keep = gx.cells.get(c).is_some_and(|d| d.mesh.id() == gpu.mesh);
+        if !keep && gx.cells.contains_key(c) {
+            rebaked_cells.push(*c);
+        }
+        keep
+    });
+    cache.wmos.retain(|e, gpu| {
+        let keep = gx.wmos.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh);
+        if !keep && gx.wmos.contains_key(e) {
+            rebaked_ents.push(*e);
+        }
+        keep
+    });
+    cache.props.retain(|e, gpu| {
+        let keep = gx.props.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh);
+        if !keep && gx.props.contains_key(e) {
+            rebaked_ents.push(*e);
+        }
+        keep
+    });
 
+    // MONKEY (perf 1115): `WOW_PERF_ASSEMBLE_CAP` (default 4, `0` = unlimited as before) bounds the
+    // regions assembled per frame once the cache is warm, so a flight or a run into a city spreads
+    // the bind-group / texture-array work over frames instead of one hitch. The cold start (a map
+    // load, under `ASSEMBLE_WARM` cached regions) stays unlimited so the reveal never shows holes.
+    let mut assemble_budget = assemble_budget(cache.cells.len() + cache.wmos.len() + cache.props.len());
     for vis in &gx.visible {
         match vis {
             GxDoodadVis::Cell(cell) => {
                 if cache.cells.contains_key(cell) {
                     continue;
+                }
+                if assemble_budget == 0 && !rebaked_cells.contains(cell) {
+                    continue; // MONKEY (perf 1115)
                 }
                 let Some(draw) = gx.cells.get(cell) else {
                     continue;
@@ -582,11 +607,15 @@ fn prepare_static_gx(
                     &images,
                 ) {
                     cache.cells.insert(*cell, gpu);
+                    assemble_budget = assemble_budget.saturating_sub(1); // MONKEY (perf 1115)
                 }
             }
             GxDoodadVis::Prop(entity, _) => {
                 if cache.props.contains_key(entity) {
                     continue;
+                }
+                if assemble_budget == 0 && !rebaked_ents.contains(entity) {
+                    continue; // MONKEY (perf 1115)
                 }
                 let Some(draw) = gx.props.get(entity) else {
                     continue;
@@ -603,6 +632,7 @@ fn prepare_static_gx(
                     &images,
                 ) {
                     cache.props.insert(*entity, gpu);
+                    assemble_budget = assemble_budget.saturating_sub(1); // MONKEY (perf 1115)
                 }
             }
         }
@@ -610,6 +640,9 @@ fn prepare_static_gx(
     for (entity, _) in &gx.visible_wmos {
         if cache.wmos.contains_key(entity) {
             continue;
+        }
+        if assemble_budget == 0 && !rebaked_ents.contains(entity) {
+            continue; // MONKEY (perf 1115)
         }
         let Some(draw) = gx.wmos.get(entity) else {
             continue;
@@ -626,6 +659,7 @@ fn prepare_static_gx(
             &images,
         ) {
             cache.wmos.insert(*entity, gpu);
+            assemble_budget = assemble_budget.saturating_sub(1); // MONKEY (perf 1115)
         }
     }
     pool.drain_pending(&render_device, &render_queue);
@@ -723,6 +757,25 @@ fn prepare_static_gx(
         if let (Some(gpu), Some(draw)) = (cache.props.get_mut(entity), gx.props.get(entity)) {
             sync_fog(gpu, draw, sel);
         }
+    }
+}
+
+/// MONKEY (perf 1115): cached regions below which the assembly stays unlimited (a map load).
+const ASSEMBLE_WARM: usize = 32;
+
+/// MONKEY (perf 1115): this frame's region-assembly budget, `usize::MAX` for unlimited.
+fn assemble_budget(cached: usize) -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        std::env::var("WOW_PERF_ASSEMBLE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+    });
+    if cap == 0 || cached < ASSEMBLE_WARM {
+        usize::MAX
+    } else {
+        cap
     }
 }
 
@@ -1232,12 +1285,12 @@ impl ViewNode for StaticGxNode {
         }
         // All four pipelines or none: a region drawing only its opaque half would flash its
         // cutout content off for a frame.
-        let mut ready: HashMap<(bool, bool), &RenderPipeline> = HashMap::default();
-        for (k, id) in &pipes.pipelines {
+        // MONKEY (perf 1115): an array indexed `(cutout << 1) | two_sided` instead of a per-run
+        // HashMap lookup; the same four pipelines, the same all-or-none gate.
+        let mut ready: [Option<&RenderPipeline>; 4] = [None; 4];
+        for ((cutout, two_sided), id) in &pipes.pipelines {
             match pipeline_cache.get_render_pipeline(*id) {
-                Some(p) => {
-                    ready.insert(*k, p);
-                }
+                Some(p) => ready[(usize::from(*cutout) << 1) | usize::from(*two_sided)] = Some(p),
                 None => return Ok(()),
             }
         }
@@ -1265,6 +1318,12 @@ impl ViewNode for StaticGxNode {
             view_offsets.push(oit.offset);
         }
         pass.set_bind_group(0, &view_bind.main, &view_offsets);
+        // MONKEY (perf 1115): groups 2 (light) and 3 (torch) are frame-constant, so set once, not
+        // per run; the pipeline and group 1 are re-set only when they change.
+        pass.set_bind_group(2, &light_bind.0, &[]);
+        pass.set_bind_group(3, &torch_bind.group, &[]);
+        let mut cur_pipe: usize = usize::MAX;
+        let mut cur_bg: *const BindGroup = std::ptr::null();
         for (gpu, draw, sel) in &resolved {
             let Some(mesh) = meshes.get(draw.mesh.id()) else {
                 continue;
@@ -1290,10 +1349,19 @@ impl ViewNode for StaticGxNode {
                         continue;
                     }
                 }
-                pass.set_render_pipeline(ready[&(run.cutout, run.two_sided)]);
-                pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
-                pass.set_bind_group(2, &light_bind.0, &[]);
-                pass.set_bind_group(3, &torch_bind.group, &[]);
+                let pipe = (usize::from(run.cutout) << 1) | usize::from(run.two_sided);
+                if pipe != cur_pipe {
+                    let Some(p) = ready[pipe] else {
+                        continue;
+                    };
+                    pass.set_render_pipeline(p);
+                    cur_pipe = pipe;
+                }
+                let bg = &gpu.bind_groups[run.slot].1;
+                if !std::ptr::eq(bg, cur_bg) {
+                    pass.set_bind_group(1, bg, &[]);
+                    cur_bg = bg;
+                }
                 pass.draw_indexed(
                     (islice.range.start + run.index_range.start)
                         ..(islice.range.start + run.index_range.end),

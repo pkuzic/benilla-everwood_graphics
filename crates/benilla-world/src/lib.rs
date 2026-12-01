@@ -125,6 +125,7 @@ pub mod interact;
 pub mod interior;
 pub mod layout_keys;
 pub mod lighting;
+pub mod perf_switch; // MONKEY (perf 1115): WOW_PERF_* kill switches
 pub mod liquid;
 pub mod log_ring;
 

@@ -148,6 +148,8 @@ pub(crate) fn gx_perf_guard(i: usize) -> GxPerfGuard {
 }
 
 /// One diverted batch, kept after its cell bakes so an unload or a later admission can re-bake.
+// MONKEY (perf 1115): `Clone` so the async bake can snapshot a region's items (all fields are Arc/Copy/Handle).
+#[derive(Clone)]
 struct GxItem {
     geometry: Arc<RenderSubmesh>,
     transform: Transform,
@@ -189,6 +191,7 @@ struct GxItem {
 
 /// A WMO-prop item's referrer set (an index into [`GxCell::sets`]) and folded SH-probe slot;
 /// `None` takes exterior light, as on the entity path.
+#[derive(Clone)] // MONKEY (perf 1115)
 struct GxItemProp {
     set: u16,
     slot: Option<u16>,
@@ -237,6 +240,7 @@ enum FaderState {
 }
 
 /// A WMO item's baked facts (see [`GxWmoBatch`]).
+#[derive(Clone)] // MONKEY (perf 1115)
 struct GxItemWmo {
     group: u16,
     interior: bool,
@@ -281,6 +285,9 @@ struct GxCell {
     pick_bounds: Option<(Vec3, Vec3)>,
     /// An item without a bound: the cell is always walked.
     pick_unbounded: bool,
+    /// MONKEY (perf 1115): the region's in-flight off-thread bake (`WOW_PERF_ASYNC_BAKE`); the
+    /// previous bake keeps drawing until it lands. Dropped with the region, which cancels it.
+    bake_task: Option<bevy::tasks::Task<bake::BakeOut>>,
 }
 
 impl GxCell {
@@ -450,17 +457,17 @@ impl StaticGx {
         let cells = self
             .cells
             .iter()
-            .filter(|(k, s)| s.dirty && !s.items.is_empty() && !world.cells.contains_key(*k))
+            .filter(|(k, s)| (s.dirty || s.bake_task.is_some()) && !s.items.is_empty() && !world.cells.contains_key(*k))
             .count();
         let wmos = self
             .wmos
             .iter()
-            .filter(|(k, s)| s.dirty && !s.items.is_empty() && !world.wmos.contains_key(*k))
+            .filter(|(k, s)| (s.dirty || s.bake_task.is_some()) && !s.items.is_empty() && !world.wmos.contains_key(*k))
             .count();
         let props = self
             .props
             .iter()
-            .filter(|(k, s)| s.dirty && !s.items.is_empty() && !world.props.contains_key(*k))
+            .filter(|(k, s)| (s.dirty || s.bake_task.is_some()) && !s.items.is_empty() && !world.props.contains_key(*k))
             .count();
         cells + wmos + props
     }

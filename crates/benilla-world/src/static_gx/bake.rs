@@ -48,6 +48,131 @@ const CENSUS_SETTLE_FRAMES: u32 = 60;
 /// The ceiling on that hold (~10 s), so counts that never settle, as on a flight path, still print.
 const CENSUS_MAX_HOLD_FRAMES: u32 = 600;
 
+/// MONKEY (perf 1115): the region kinds the flush bakes, for the shared per-region step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegionKind {
+    Cell,
+    Wmo,
+    Prop,
+}
+
+/// MONKEY (perf 1115): a finished off-thread bake, published by a later frame's flush.
+pub(super) struct BakeOut {
+    mesh: Mesh,
+    draw: render::GxCellDraw,
+    /// The fader uid of each item in the bake's (sorted) item order, for the publish-time remap.
+    fader_uids: Vec<Option<u32>>,
+    /// A prop region's referrer sets as they stood at the snapshot.
+    sets: Vec<std::sync::Arc<[u16]>>,
+}
+
+/// MONKEY (perf 1115): `WOW_PERF_ASYNC_BAKE=0` restores the synchronous main-thread bake.
+fn async_bake_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_switch::enabled("WOW_PERF_ASYNC_BAKE"))
+}
+
+/// Sorted by (bucket, texture) so the node draws one range per run, not one per item; a WMO's
+/// group or a prop's referrer set joins the key (the PVS selects per group, so a run must not
+/// cross one).
+fn sort_region_items(items: &mut [GxItem], kind: RegionKind) {
+    items.sort_by_key(|i| {
+        (
+            (u8::from(i.cutout) << 1) | u8::from(i.two_sided),
+            i.texture,
+            match kind {
+                RegionKind::Cell => 0,
+                RegionKind::Wmo => i.wmo.as_ref().map_or(0, |w| w.group),
+                RegionKind::Prop => i.prop.as_ref().map_or(0, |p| p.set),
+            },
+        )
+    });
+}
+
+enum RegionStep {
+    Idle,
+    Remove,
+    Publish(render::GxCellDraw),
+}
+
+/// One region's flush step: land a finished off-thread bake, or start a due bake (off-thread when
+/// the pool is up, `now` is not set and the switch is on; else inline, as before).
+fn step_region(
+    state: &mut super::GxCell,
+    published: bool,
+    frame: u32,
+    now: bool,
+    kind: RegionKind,
+    meshes: &mut Assets<Mesh>,
+) -> RegionStep {
+    use bevy::tasks::{block_on, futures_lite::future};
+    if let Some(task) = state.bake_task.as_mut() {
+        // `flush_now` is the reveal gate's end of a load: wait the bake out rather than draw holes.
+        let out = if now {
+            state.bake_task.take().map(block_on)
+        } else {
+            let polled = block_on(future::poll_once(task));
+            if polled.is_some() {
+                state.bake_task = None;
+            }
+            polled
+        };
+        let Some(out) = out else {
+            return RegionStep::Idle; // still baking: the previous bake keeps drawing
+        };
+        if state.items.is_empty() {
+            state.dirty = true; // the empty branch removes it next frame
+            return RegionStep::Idle;
+        }
+        // The fader kill targets move to this bake's item order exactly when it publishes, so the
+        // previous bake's bitmap was never read against the new order.
+        remap_fader_uids(state, out.fader_uids.iter().copied());
+        let mut draw = out.draw;
+        draw.mesh = meshes.add(out.mesh);
+        if kind == RegionKind::Prop {
+            draw.sets = out.sets;
+        }
+        return RegionStep::Publish(draw);
+    }
+    if !bake_due(state, published, frame, now) {
+        return RegionStep::Idle;
+    }
+    state.dirty = false;
+    if state.items.is_empty() {
+        return RegionStep::Remove;
+    }
+    if !now && async_bake_enabled() {
+        if let Some(pool) = bevy::tasks::AsyncComputeTaskPool::try_get() {
+            let mut items = state.items.clone();
+            let sets = if kind == RegionKind::Prop {
+                state.sets.clone()
+            } else {
+                Vec::new()
+            };
+            state.bake_task = Some(pool.spawn(async move {
+                sort_region_items(&mut items, kind);
+                let fader_uids = items.iter().map(|i| i.fader).collect();
+                let (mesh, draw) = bake_data(&items);
+                BakeOut {
+                    mesh,
+                    draw,
+                    fader_uids,
+                    sets,
+                }
+            }));
+            return RegionStep::Idle;
+        }
+    }
+    sort_region_items(&mut state.items, kind);
+    remap_fader_items(state);
+    let (mesh, mut draw) = bake_data(&state.items);
+    draw.mesh = meshes.add(mesh);
+    if kind == RegionKind::Prop {
+        draw.sets = state.sets.clone();
+    }
+    RegionStep::Publish(draw)
+}
+
 /// Bake dirty-and-quiet cells into retained draw data; publish into [`render::GxWorld`].
 pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Assets<Mesh>>) {
     let _t = super::gx_perf_guard(0);
@@ -64,81 +189,60 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         ..
     } = &mut *gx;
     for (&cell, state) in cells.iter_mut() {
-        if !bake_due(state, world.cells.contains_key(&cell), frame, now) {
-            continue;
+        let published = world.cells.contains_key(&cell);
+        match step_region(state, published, frame, now, RegionKind::Cell, &mut meshes) {
+            RegionStep::Idle => {}
+            RegionStep::Remove => {
+                world.cells.remove(&cell);
+            }
+            RegionStep::Publish(baked) => {
+                debug!(
+                    "static-gx: cell ({},{}) baked — {} item(s), {} vert(s)",
+                    cell.0,
+                    cell.1,
+                    state.items.len(),
+                    baked.draws.last().map_or(0, |d| d.vertex_range.end),
+                );
+                world.cells.insert(cell, std::sync::Arc::new(baked));
+            }
         }
-        state.dirty = false;
-        if state.items.is_empty() {
-            world.cells.remove(&cell);
-            continue;
-        }
-        // Sorted by (bucket, texture) so the node draws one range per run, not one per item.
-        state
-            .items
-            .sort_by_key(|i| ((u8::from(i.cutout) << 1) | u8::from(i.two_sided), i.texture));
-        remap_fader_items(state);
-        let baked = bake_cell(&state.items, &mut meshes);
-        debug!(
-            "static-gx: cell ({},{}) baked — {} item(s), {} vert(s)",
-            cell.0,
-            cell.1,
-            state.items.len(),
-            baked.draws.last().map_or(0, |d| d.vertex_range.end),
-        );
-        world.cells.insert(cell, std::sync::Arc::new(baked));
     }
     for (&instance, state) in wmos.iter_mut() {
-        if !bake_due(state, world.wmos.contains_key(&instance), frame, now) {
-            continue;
+        let published = world.wmos.contains_key(&instance);
+        match step_region(state, published, frame, now, RegionKind::Wmo, &mut meshes) {
+            RegionStep::Idle => {}
+            RegionStep::Remove => {
+                world.wmos.remove(&instance);
+            }
+            RegionStep::Publish(baked) => {
+                debug!(
+                    "static-gx: wmo {instance} baked — {} item(s), {} group(s), {} vert(s)",
+                    state.items.len(),
+                    baked.groups.len(),
+                    baked.draws.last().map_or(0, |d| d.vertex_range.end),
+                );
+                world.wmos.insert(instance, std::sync::Arc::new(baked));
+            }
         }
-        state.dirty = false;
-        if state.items.is_empty() {
-            world.wmos.remove(&instance);
-            continue;
-        }
-        // The group joins the key: the PVS selects per group, so a run must not cross one.
-        state.items.sort_by_key(|i| {
-            (
-                (u8::from(i.cutout) << 1) | u8::from(i.two_sided),
-                i.texture,
-                i.wmo.as_ref().map_or(0, |w| w.group),
-            )
-        });
-        let baked = bake_cell(&state.items, &mut meshes);
-        debug!(
-            "static-gx: wmo {instance} baked — {} item(s), {} group(s), {} vert(s)",
-            state.items.len(),
-            baked.groups.len(),
-            baked.draws.last().map_or(0, |d| d.vertex_range.end),
-        );
-        world.wmos.insert(instance, std::sync::Arc::new(baked));
     }
     // Prop regions: the referrer set is the selection key, and the draw carries the set list.
     for (&instance, state) in props.iter_mut() {
-        if !bake_due(state, world.props.contains_key(&instance), frame, now) {
-            continue;
+        let published = world.props.contains_key(&instance);
+        match step_region(state, published, frame, now, RegionKind::Prop, &mut meshes) {
+            RegionStep::Idle => {}
+            RegionStep::Remove => {
+                world.props.remove(&instance);
+            }
+            RegionStep::Publish(baked) => {
+                debug!(
+                    "static-gx: props {instance} baked — {} item(s), {} set(s), {} vert(s)",
+                    state.items.len(),
+                    baked.sets.len(),
+                    baked.draws.last().map_or(0, |d| d.vertex_range.end),
+                );
+                world.props.insert(instance, std::sync::Arc::new(baked));
+            }
         }
-        state.dirty = false;
-        if state.items.is_empty() {
-            world.props.remove(&instance);
-            continue;
-        }
-        state.items.sort_by_key(|i| {
-            (
-                (u8::from(i.cutout) << 1) | u8::from(i.two_sided),
-                i.texture,
-                i.prop.as_ref().map_or(0, |p| p.set),
-            )
-        });
-        let mut baked = bake_cell(&state.items, &mut meshes);
-        baked.sets = state.sets.clone();
-        debug!(
-            "static-gx: props {instance} baked — {} item(s), {} set(s), {} vert(s)",
-            state.items.len(),
-            baked.sets.len(),
-            baked.draws.last().map_or(0, |d| d.vertex_range.end),
-        );
-        world.props.insert(instance, std::sync::Arc::new(baked));
     }
 }
 
@@ -166,11 +270,21 @@ fn remap_fader_items(state: &mut super::GxCell) {
     if state.faders.is_empty() {
         return;
     }
+    let uids: Vec<Option<u32>> = state.items.iter().map(|i| i.fader).collect();
+    remap_fader_uids(state, uids);
+}
+
+/// MONKEY (perf 1115): [`remap_fader_items`] from an item-order list of fader uids, so an
+/// off-thread bake remaps against ITS order at publish, not the live (possibly changed) items.
+fn remap_fader_uids(state: &mut super::GxCell, uids: impl IntoIterator<Item = Option<u32>>) {
+    if state.faders.is_empty() {
+        return;
+    }
     for f in state.faders.values_mut() {
         f.items.clear();
     }
-    for (idx, item) in state.items.iter().enumerate() {
-        if let Some(uid) = item.fader {
+    for (idx, uid) in uids.into_iter().enumerate() {
+        if let Some(uid) = uid {
             if let Some(f) = state.faders.get_mut(&uid) {
                 f.items
                     .push(u16::try_from(idx).expect("gx cell under u16 items"));
@@ -180,8 +294,18 @@ fn remap_fader_items(state: &mut super::GxCell) {
     state.bits_stale = true;
 }
 
-/// Bake one cell's or region's recentred mesh, per-item draws and per-selection-key bounds.
+/// MONKEY (perf 1115): the inline bake the unit tests drive.
+#[cfg(test)]
 fn bake_cell(items: &[GxItem], meshes: &mut Assets<Mesh>) -> render::GxCellDraw {
+    let (mesh, mut draw) = bake_data(items);
+    draw.mesh = meshes.add(mesh);
+    draw
+}
+
+/// Bake one cell's or region's recentred mesh, per-item draws and per-selection-key bounds.
+/// MONKEY (perf 1115): pure CPU work over the items (no asset access), so it can run off-thread;
+/// the caller adds the mesh and fills `draw.mesh`.
+fn bake_data(items: &[GxItem]) -> (Mesh, render::GxCellDraw) {
     use bevy::math::DVec3;
     // World positions stay f64 until recentred: an f32 coordinate near 9,000 yd rounds by up to
     // ~0.0005 yd, half an indoor pixel, which would shift every interpolant.
@@ -309,8 +433,8 @@ fn bake_cell(items: &[GxItem], meshes: &mut Assets<Mesh>) -> render::GxCellDraw 
     mesh.insert_indices(Indices::U32(indices));
     // All-zero; the flush marks a fader cell `bits_stale`, so the scan fills it before publish.
     let killed = vec![0u64; draws.len().div_ceil(64)];
-    render::GxCellDraw {
-        mesh: meshes.add(mesh),
+    let draw = render::GxCellDraw {
+        mesh: Handle::default(),
         origin,
         aabb: Aabb::from_min_max((mn - origin64).as_vec3(), (mx - origin64).as_vec3()),
         draws,
@@ -326,7 +450,8 @@ fn bake_cell(items: &[GxItem], meshes: &mut Assets<Mesh>) -> render::GxCellDraw 
         sets: Vec::new(), // filled by the flush for a prop region
         killed,
         killed_rev: 0,
-    }
+    };
+    (mesh, draw)
 }
 
 #[cfg(test)]
