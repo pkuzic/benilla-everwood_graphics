@@ -437,6 +437,17 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     // No `game://` source: the five UI shaders are compiled in by `crate::shaders`
     // (`embedded://benilla_app/shaders/…`), so no build-machine path reaches the binary.
 
+    // MONKEY (perf lane X, 2026-11-26): `WinitSettings::game()` runs an UNFOCUSED window at reactive
+    // 1/60 s, and every FPS-journal run (profile1124, probes) opens unfocused on purpose, so each one
+    // read exactly 16.67 ms once a scene beat 60 fps. `$WOW_NOVSYNC=1` is already the measurement
+    // switch: with it, both modes are Continuous. Players never set it; their window is unchanged.
+    // Inserted before the plugins: `WinitPlugin` only fills the resource in when it is absent.
+    if video::novsync_env() {
+        app.insert_resource(bevy::winit::WinitSettings {
+            focused_mode: bevy::winit::UpdateMode::Continuous,
+            unfocused_mode: bevy::winit::UpdateMode::Continuous,
+        });
+    }
     app.add_plugins(benilla_world::boot::tuned_default_plugins(Window {
         title: "benilla".into(),
         // Born in the player's display mode (`gxWindow` read straight off `config.toml`) rather
