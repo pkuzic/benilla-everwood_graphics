@@ -62,6 +62,40 @@ pub struct CutoutBucket {
 }
 
 impl StaticGx {
+    /// MONKEY (perf2 A4): a fingerprint of the resident batches the static shadow casters gather
+    /// within `reach` of `center` ([`caster_in_reach`], solid and cutout alike): each such batch's
+    /// residency stamp, geometry `Arc` and transform, summed order-independently. A residency
+    /// change outside the sphere leaves it unchanged, so the world-shadow lane re-gathers only when
+    /// something inside the casters' reach arrived, left or moved.
+    pub fn shadow_caster_key(&self, center: Vec3, reach: f32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut sum = 0u64;
+        for cell in self
+            .cells
+            .values()
+            .chain(self.wmos.values())
+            .chain(self.props.values())
+        {
+            for item in &cell.items {
+                if !caster_in_reach(&item.transform, item.local_aabb.as_ref(), center, reach) {
+                    continue;
+                }
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                cell.last_change.hash(&mut hash);
+                (std::sync::Arc::as_ptr(&item.geometry) as usize).hash(&mut hash);
+                item.cutout.hash(&mut hash);
+                item.texture.hash(&mut hash);
+                item.transform
+                    .to_matrix()
+                    .to_cols_array()
+                    .map(f32::to_bits)
+                    .hash(&mut hash);
+                sum = sum.wrapping_add(hash.finish());
+            }
+        }
+        sum
+    }
+
     /// Append world-space (Bevy) shadow-caster triangles for resident static geometry whose
     /// bounds come within `reach` of `center` ([`caster_in_reach`]), onto the caller's buffers (the character
     /// system recycles them across rebuilds). Whole triangles referencing out-of-range indices are

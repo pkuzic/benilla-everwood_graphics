@@ -1003,9 +1003,23 @@ mod tests {
             !light.contains("clamp(sun_lobe"),
             "the SH lobe clamps before the colour multiplies it again"
         );
+        // MONKEY (snow cover): the vertex colour passes through `snow_light`, which is the
+        // identity at snow weight 0, so outside snow this is still `base.rgb * in.primary`.
         assert!(
-            fragment.contains("var rgb = base.rgb * in.primary;"),
+            fragment.contains("var rgb = base.rgb * wet_hook::snow_light(in.primary, snow_w_g);"),
             "the texel multiplies the vertex colour outside the clamp again"
+        );
+        let wet = include_str!("../../../benilla-assets/src/shaders/wet_hook.wgsl");
+        let snow = &wet[wet
+            .find("fn snow_light(")
+            .expect("`snow_light` is gone from wet_hook.wgsl")..];
+        assert!(
+            snow.contains(
+                "if (w <= 0.0) {
+        return light;
+    }"
+            ),
+            "`snow_light` must return the light untouched at snow weight 0"
         );
         assert!(
             fragment.contains("rgb = base.rgb * mix(vc.rgb, in.primary, vc.a);"),

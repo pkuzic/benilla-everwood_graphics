@@ -386,6 +386,9 @@ struct CaptureCtx {
     probe_samples: Vec<f32>,
     /// Process CPU seconds at the first sample, the baseline for the probe line's `cpu_ms`.
     probe_cpu_start: Option<f64>,
+    /// MONKEY (perf2): this thread's CPU seconds at the first sample, for the probe line's
+    /// `main_ms` (only printed when the probe runs on the main thread).
+    probe_main_start: Option<f64>,
     /// Wall-clock start of the run ([`capture_deadline`]). A real [`Instant`]: under the frozen
     /// clock `Time<Real>` is itself manual and would only count frames.
     started: Instant,
@@ -711,6 +714,7 @@ impl Plugin for CapturePlugin {
                 resized: false,
                 probe_samples: Vec::new(),
                 probe_cpu_start: None,
+                probe_main_start: None,
                 started: Instant::now(),
                 deadline: capture_deadline(),
                 frames: 0,
@@ -1027,6 +1031,9 @@ fn drive_capture(
         Phase::ProbeWarmup(n) => {
             if n + 1 >= PROBE_WARMUP_FRAMES {
                 ctx.probe_cpu_start = crate::perf::process_cpu_secs();
+                ctx.probe_main_start = (std::thread::current().name() == Some("main"))
+                    .then(crate::perf::main_thread_cpu_secs)
+                    .flatten();
                 Phase::Probing(0)
             } else {
                 Phase::ProbeWarmup(n + 1)
@@ -1073,6 +1080,16 @@ fn drive_capture(
                     }
                     _ => String::new(),
                 };
+                // MONKEY (perf2): the main thread's own CPU per frame (the serial part that bounds
+                // the frame; `cpu_ms` is every thread), and the build profile, so a dev-build
+                // number is never read as a release one.
+                let main = match (ctx.probe_main_start, crate::perf::main_thread_cpu_secs()) {
+                    (Some(t0), Some(t1)) if std::thread::current().name() == Some("main") => {
+                        format!(" main_ms={:.2}", (t1 - t0) * 1000.0 / v.len() as f64)
+                    }
+                    _ => String::new(),
+                };
+                let cpu = format!("{cpu}{main} profile={}", benilla_world::build_id::profile());
                 // The present mode measured under, so a silently railed uncap is diagnosable.
                 let present = windows
                     .single()

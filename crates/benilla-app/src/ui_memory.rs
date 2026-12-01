@@ -136,13 +136,29 @@ pub(crate) struct UiMemoryPlugin;
 impl Plugin for UiMemoryPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScriptMemoryWatch>()
-            .init_resource::<LeavingWorldArmed>()
-            .add_systems(
+            .init_resource::<LeavingWorldArmed>();
+        // MONKEY (perf2 B6): the watch lent the whole script host every frame. It runs at 2 Hz now
+        // (`WOW_PERF_MEMWATCH_2HZ=0` = every frame, as `0x495590`): the 15 s grace and the popup
+        // are a human-scale clock, so a verdict up to half a second late changes nothing a player
+        // sees, and the collection it forces when over the limit runs less often, not more.
+        if benilla_world::perf_switch::enabled("WOW_PERF_MEMWATCH_2HZ") {
+            app.add_systems(
+                PreUpdate,
+                watch_script_memory
+                    .before(crate::ui_script::run_pending_reload)
+                    .run_if(crate::ui_script::ingame_ui_up)
+                    .run_if(bevy::time::common_conditions::on_real_timer(
+                        std::time::Duration::from_millis(500),
+                    )),
+            );
+        } else {
+            app.add_systems(
                 PreUpdate,
                 watch_script_memory
                     .before(crate::ui_script::run_pending_reload)
                     .run_if(crate::ui_script::ingame_ui_up),
             );
+        }
     }
 }
 

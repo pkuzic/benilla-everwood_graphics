@@ -208,6 +208,12 @@ fn frame_info(cx: &mut Cx, t: TableRef) -> Option<(String, Vec<(String, Value)>)
     Some((name, scripts))
 }
 
+/// MONKEY (perf2 B2): the run condition of [`panel_ui`]: the panel did nothing while closed, but
+/// lent the whole script host first.
+pub(super) fn panel_open(ins: Res<LuaInspector>) -> bool {
+    ins.open
+}
+
 pub(super) fn panel_ui(
     mut contexts: EguiContexts,
     mut hosted_vm: crate::script_calls::HostedVm,

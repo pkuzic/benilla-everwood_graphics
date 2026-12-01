@@ -7,8 +7,10 @@
 use benilla_formats::LiquidKind;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use std::sync::Arc;
+
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
-use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferUsages};
+use bevy::render::render_resource::{Buffer, BufferDescriptor, BufferId, BufferUsages};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
 
@@ -329,8 +331,81 @@ pub const CLAIM_ENTRY_SHIFT: u32 = 17;
 /// entries. Its own resource and its own GPU buffer on purpose: [`LightStd430`] is mirrored by
 /// three shaders plus the portrait booth and must never be resized, and only `static_gx` reads
 /// this. `static_gx::render` owns the buffer and the binding.
-#[derive(Resource, Clone, ExtractResource)]
-pub struct RoomClaimTable(pub Box<[u32; GRID_TABLE_WORDS]>);
+///
+/// MONKEY (perf2 D1): the packer rebuilds the table every frame into `scratch`; only a table that
+/// differs from the published one is published (a fresh `Arc`, a new `generation`, the differing
+/// word range) and only then is the resource marked changed. Extract used to clone all ~219 KiB
+/// every frame and the render side `memcmp`'d it against its last upload; now extract clones an
+/// `Arc` on a changed frame and the render side uploads the dirty range.
+#[derive(Resource)]
+pub struct RoomClaimTable {
+    /// This frame's packed words, rebuilt in place by the packer.
+    scratch: Box<[u32; GRID_TABLE_WORDS]>,
+    /// The last differing table, as the render side receives it.
+    published: Arc<[u32; GRID_TABLE_WORDS]>,
+    /// Bumped on each publish.
+    generation: u64,
+    /// The words `published` differs in from the previous generation, `start..end`.
+    dirty: std::ops::Range<usize>,
+}
+
+impl RoomClaimTable {
+    /// The packer's scratch words.
+    fn scratch_mut(&mut self) -> &mut [u32; GRID_TABLE_WORDS] {
+        &mut self.scratch
+    }
+
+    /// The published words: what the GPU buffer holds once the render side has caught up.
+    pub fn words(&self) -> &[u32; GRID_TABLE_WORDS] {
+        &self.published
+    }
+
+    /// Publish `scratch` if it differs from the published table; whether it did.
+    fn publish(&mut self) -> bool {
+        let (new, old) = (&self.scratch[..], &self.published[..]);
+        let Some(first) = new.iter().zip(old).position(|(a, b)| a != b) else {
+            return false;
+        };
+        let last = new
+            .iter()
+            .zip(old)
+            .rposition(|(a, b)| a != b)
+            .unwrap_or(first);
+        match Arc::get_mut(&mut self.published) {
+            // The render world dropped its copy: reuse the allocation.
+            Some(words) => words.copy_from_slice(&self.scratch[..]),
+            // Through a slice: `Arc::new(*scratch)` would put the ~219 KiB array on the stack.
+            None => {
+                let words: Arc<[u32]> = Arc::from(&self.scratch[..]);
+                self.published = words.try_into().expect("the claim table's fixed length");
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = first..last + 1;
+        true
+    }
+}
+
+/// MONKEY (perf2 D1): the render world's view of [`RoomClaimTable`]: the published words, their
+/// generation and the range that differs from the generation before.
+#[derive(Resource, Clone)]
+pub struct ExtractedRoomClaims {
+    pub words: Arc<[u32; GRID_TABLE_WORDS]>,
+    pub generation: u64,
+    pub dirty: std::ops::Range<usize>,
+}
+
+impl ExtractResource for ExtractedRoomClaims {
+    type Source = RoomClaimTable;
+
+    fn extract_resource(source: &RoomClaimTable) -> Self {
+        Self {
+            words: source.published.clone(),
+            generation: source.generation,
+            dirty: source.dirty.clone(),
+        }
+    }
+}
 
 /// MONKEY (room gate): the claim table's byte size — the one place `static_gx::render` sizes its
 /// GPU buffer from, so the table cannot grow here and leave the binding short (a bound storage
@@ -342,7 +417,15 @@ pub fn room_claim_bytes() -> u64 {
 
 impl Default for RoomClaimTable {
     fn default() -> Self {
-        Self(vec![0; GRID_TABLE_WORDS].into_boxed_slice().try_into().unwrap())
+        let zero = || -> Box<[u32; GRID_TABLE_WORDS]> {
+            vec![0; GRID_TABLE_WORDS].into_boxed_slice().try_into().unwrap()
+        };
+        Self {
+            scratch: zero(),
+            published: Arc::from(zero()),
+            generation: 0,
+            dirty: 0..GRID_TABLE_WORDS,
+        }
     }
 }
 
@@ -694,7 +777,7 @@ pub(super) fn register(app: &mut App) {
         // MONKEY (p0 MonkeyFrame): the per-frame programme parameters any system may write.
         .init_resource::<super::MonkeyFrame>()
         .add_plugins(ExtractResourcePlugin::<WowLightData>::default())
-        .add_plugins(ExtractResourcePlugin::<RoomClaimTable>::default())
+        .add_plugins(ExtractResourcePlugin::<ExtractedRoomClaims>::default())
         .add_plugins(ExtractResourcePlugin::<SharedLightBuffer>::default())
         .add_plugins(ExtractResourcePlugin::<super::prop_probes::PropProbeExtract>::default())
         // After transform propagation: a carried light (a torch in a hand) is a child of a moving
@@ -1662,10 +1745,13 @@ fn build_light_data(
         dynamic_interiors.fill * dynamic_interiors.interior_gain,
         dynamic_interiors.exposure,
     ];
+    // MONKEY (perf2 D1): the claims pack into the table's scratch without marking it changed; it is
+    // published (and marked) below only when the words differ from the last published table.
+    let table = claims.bypass_change_detection().scratch_mut();
     for (i, (_, p, range, rgb, _, lane, claim, _)) in pts.iter().enumerate() {
         fresh.points[2 * i] = [p.x, p.y, p.z, *range];
         fresh.points[2 * i + 1] = [rgb[0], rgb[1], rgb[2], *lane];
-        claim.write(&mut claims.0[i * ROOM_CLAIM_STRIDE..][..ROOM_CLAIM_STRIDE]);
+        claim.write(&mut table[i * ROOM_CLAIM_STRIDE..][..ROOM_CLAIM_STRIDE]);
     }
     // MONKEY (perf 1115 light early-out): row 510 (first row past the 255-entry cap) = the sort
     // origin + the largest packed range, so `point_light_pick` (static_gx.wgsl / wow_model.wgsl)
@@ -1696,7 +1782,8 @@ fn build_light_data(
     // Entries past the count are stale in the point table by design (the count row guards every
     // reader) — but the claim table is read at the SAME index, so a stale head there would gate a
     // live light with a dead building's identity. Clear the tail instead of trusting the count.
-    for slot in claims.0[pts.len() * ROOM_CLAIM_STRIDE..MONKEY_CLAIM_WORDS].iter_mut() {
+    let table = claims.bypass_change_detection().scratch_mut();
+    for slot in table[pts.len() * ROOM_CLAIM_STRIDE..MONKEY_CLAIM_WORDS].iter_mut() {
         *slot = 0;
     }
     // The appended room bitmap is a conservative shortlist; the shader still applies every
@@ -1705,14 +1792,17 @@ fn build_light_data(
     if *MONKEY_ROOM_INDEX_ENABLED
         .get_or_init(|| std::env::var("WOW_MONKEY_ROOM_INDEX").as_deref() != Ok("0"))
     {
-        monkey_build_index(&mut claims.0[..], &fresh.points, pts.len());
+        monkey_build_index(&mut table[..], &fresh.points, pts.len());
     } else {
         // Zero header selects the unchanged full-scan shader path for same-build measurement.
-        claims.0[MONKEY_CLAIM_WORDS..].fill(0);
+        table[MONKEY_CLAIM_WORDS..].fill(0);
     }
     // MONKEY (perf 1115 light grid): after the room index (which clears everything past the claim
     // records). Header word 0 = 0 keeps `point_light_pick`'s full walk.
-    monkey_build_grid(&mut claims.0[..], &fresh.points, pts.len(), cam_pos.x, cam_pos.z);
+    monkey_build_grid(&mut table[..], &fresh.points, pts.len(), cam_pos.x, cam_pos.z);
+    if claims.bypass_change_detection().publish() {
+        claims.set_changed();
+    }
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame.
     // MONKEY (room diagnostics): `=all` prints every committed row once a second, including
     // lane/claim/fade data. Eight nearest-to-camera rows can omit the hearth under investigation.
@@ -2004,10 +2094,17 @@ fn upload_light(
     queue: Res<RenderQueue>,
     buffer: Option<Res<SharedLightBuffer>>,
     data: Option<Res<WowLightData>>,
+    // MONKEY (perf2 D9): the buffer last written, so an unchanged extract skips the upload.
+    mut written: Local<Option<BufferId>>,
 ) {
     let (Some(buffer), Some(data)) = (buffer, data) else {
         return;
     };
+    let id = buffer.0.id();
+    if !data.is_changed() && *written == Some(id) {
+        return;
+    }
+    *written = Some(id);
     queue.write_buffer(&buffer.0, 0, bytemuck::bytes_of(&data.0));
 }
 

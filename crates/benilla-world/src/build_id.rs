@@ -82,6 +82,17 @@ fn commits_past_tag(describe: &str, version: &str) -> Option<u32> {
 /// Log the build id once at startup, not env-gated, so every pasted log carries it.
 pub fn banner(build: Res<BuildId>) {
     info!("benilla build {}", build.summary());
+    let _ = PROFILE.set(build.profile);
+}
+
+/// MONKEY (perf2): the running build's cargo profile, set by [`banner`] at startup.
+static PROFILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// MONKEY (perf2): the cargo profile directory of the running build (`debug`, `play`, `release`,
+/// `ship`), or `unknown` before the startup banner ran. Perf lines print it, so a dev-build
+/// measurement is never read as a release one.
+pub fn profile() -> &'static str {
+    PROFILE.get().copied().unwrap_or("unknown")
 }
 
 #[cfg(test)]

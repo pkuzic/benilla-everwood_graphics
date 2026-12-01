@@ -16,7 +16,9 @@ pub(crate) fn plugin(app: &mut App) {
     if std::env::var("WOW_FX_CENSUS").as_deref() != Ok("1") {
         return;
     }
-    app.add_systems(Update, census);
+    // MONKEY (perf2 D3): in `Last`, after every family wrote the frame's stream and before extract
+    // swaps its vertices away to the render world.
+    app.add_systems(Last, census);
 }
 
 fn census(

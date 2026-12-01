@@ -14,9 +14,9 @@ use crate::model_render::ModelKind;
 mod pick;
 
 pub use pick::{
-    cast_object_ray, cast_pick_ray, cast_pick_ray_inflated, occludes_pick, pick_at_cursor,
-    pick_object_at_cursor, ObjectHit, PickBlob, PickBox, PickMember, PickMesh, PickParts,
-    PickSource,
+    cast_entity_ray, cast_object_ray, cast_pick_ray, cast_pick_ray_inflated, occludes_pick,
+    pick_at_cursor, pick_object_at_cursor, ObjectHit, PickBlob, PickBox, PickMember, PickMesh,
+    PickParts, PickSource,
 };
 
 pub(crate) use pick::{ray_aabb, world_aabb};
@@ -89,6 +89,17 @@ impl WorldPick<'_, '_> {
             &self.sources(),
             all_hits,
         )
+    }
+
+    /// MONKEY (perf2 B3): [`Self::cast`]'s entity hits alone ([`cast_entity_ray`]): what a caller
+    /// that resolves only `ObjectHit::entity` ever keeps, without the static-pass cast.
+    pub fn cast_entities(
+        &self,
+        ray: Ray3d,
+        pickable: &HashSet<Entity>,
+        all_hits: bool,
+    ) -> Vec<(Entity, RayHit)> {
+        cast_entity_ray(ray, pickable, &self.parts, all_hits)
     }
 
     /// The identified cast through a screen pixel.

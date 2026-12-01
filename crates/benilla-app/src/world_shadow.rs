@@ -37,7 +37,8 @@ use benilla_world::model_render::{ModelPart, ShadowOccluder};
 use benilla_world::rig_palette::{RigPalettes, RigPart, RigSkin};
 use benilla_world::static_gx::StaticGx;
 use benilla_world::terrain_stream::{
-    append_terrain_torch_triangles, terrain_torch_generation, TerrainStreamer,
+    append_terrain_torch_triangles, terrain_torch_generation, terrain_torch_generation_near,
+    TerrainStreamer,
 };
 
 use crate::shadow_core::{
@@ -64,16 +65,30 @@ impl Plugin for WorldShadowPlugin {
 /// MONKEY (followups): the static caster rebuilds on 16 yd of camera drift, so a standing camera
 /// never picks up trees and doodads that stream in later. Invalidate it whenever the retained
 /// scene or terrain residency changes, while world shadows are on (Classic has them off).
+///
+/// MONKEY (perf2 A4): any residency change anywhere (a tile streaming in 1400 yd away at max view
+/// distance) used to force a full re-gather of every resident region's triangles. Now a global
+/// change only arms a check: the casters' own fingerprint ([`static_caster_key`]) is recomputed
+/// for the sphere the current caster mesh was built for, and the mesh is invalidated only when
+/// that differs, at most twice a second ([`STATIC_INVALIDATE_MIN_S`]; a deferred check runs once
+/// the window passes). `WOW_PERF_SHADOW_NEAR=0` restores invalidate-on-any-change.
+#[allow(clippy::too_many_arguments)]
 fn refresh_streamed_shadows(
     video: Res<VideoConfig>,
+    frame: Res<ShadowFrame>,
+    time: Res<Time<bevy::time::Real>>,
     gx: Option<Res<StaticGx>>,
     terrain: Option<Res<TerrainStreamer>>,
     tiles: Option<Res<Assets<AdtTile>>>,
     mut lane: ResMut<WorldLane>,
     mut seen: Local<Option<(u64, Option<u64>)>>,
+    // Armed by a residency change, cleared by the near check that answers it.
+    mut pending: Local<bool>,
+    mut last_invalidate: Local<Option<f64>>,
 ) {
     if !video.world_shadows {
         *seen = None;
+        *pending = false;
         return;
     }
     let Some(gx) = gx else { return };
@@ -85,9 +100,64 @@ fn refresh_streamed_shadows(
             .map(|(terrain, tiles)| terrain_torch_generation(terrain, tiles)),
     );
     if *seen != Some(generation) {
-        lane.invalidate_static();
         *seen = Some(generation);
+        if !near_invalidation() {
+            lane.invalidate_static();
+            return;
+        }
+        *pending = true;
     }
+    if !*pending {
+        return;
+    }
+    let (Some(at), Some(built)) = (lane.static_rebuilt_at, lane.static_key) else {
+        // A rebuild is already due; it takes the new residency and records its own key.
+        *pending = false;
+        lane.invalidate_static();
+        return;
+    };
+    let now = time.elapsed_secs_f64();
+    if last_invalidate.is_some_and(|t| now - t < STATIC_INVALIDATE_MIN_S) {
+        return; // checked again once the window passes; `pending` stays armed
+    }
+    *pending = false;
+    let key = static_caster_key(
+        &gx,
+        terrain.as_deref(),
+        tiles.as_deref(),
+        at,
+        frame.tall_reach,
+    );
+    if key != built {
+        lane.invalidate_static();
+        *last_invalidate = Some(now);
+    }
+}
+
+/// MONKEY (perf2 A4): the floor between two residency-driven static caster invalidations.
+const STATIC_INVALIDATE_MIN_S: f64 = 0.5;
+
+/// MONKEY (perf2 A4): `WOW_PERF_SHADOW_NEAR` (default on), read once.
+fn near_invalidation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| benilla_world::perf_switch::enabled("WOW_PERF_SHADOW_NEAR"))
+}
+
+/// MONKEY (perf2 A4): the static casters' source fingerprint for the sphere they gather: the
+/// retained batches in reach plus the terrain tiles whose footprint reaches it.
+fn static_caster_key(
+    gx: &StaticGx,
+    terrain: Option<&TerrainStreamer>,
+    tiles: Option<&Assets<AdtTile>>,
+    center: Vec3,
+    reach: f32,
+) -> (u64, Option<u64>) {
+    (
+        gx.shadow_caster_key(center, reach),
+        terrain
+            .zip(tiles)
+            .map(|(t, a)| terrain_torch_generation_near(t, a, center, reach)),
+    )
 }
 
 /// The alpha-tested twin of [`ShadowCasterMaterial`]: same invisible-in-forward proxy, but its
@@ -150,6 +220,8 @@ pub(crate) struct WorldLane {
     static_caster: Option<Entity>,
     static_mesh: Option<Handle<Mesh>>,
     static_rebuilt_at: Option<Vec3>,
+    /// MONKEY (perf2 A4): the caster sources' fingerprint at that rebuild ([`static_caster_key`]).
+    static_key: Option<(u64, Option<u64>)>,
     /// The alpha-tested foliage casters — one per distinct leaf texture.
     cutout: bevy::platform::collections::HashMap<AssetId<Image>, CutoutCaster>,
     /// The per-frame ENTITY-resident environment caster (gameobjects, faded doodads, WMO props).
@@ -346,6 +418,16 @@ fn update_world_shadows(
             let tris = (indices.len() / 3) as u32;
             restore_mesh_buffers(mesh, positions, indices);
             lane.static_rebuilt_at = Some(frame.light_position);
+            // MONKEY (perf2 A4): what this rebuild gathered from, for `refresh_streamed_shadows`.
+            lane.static_key = near_invalidation().then(|| {
+                static_caster_key(
+                    gx,
+                    terrain.0.as_deref(),
+                    terrain.1.as_deref(),
+                    frame.light_position,
+                    frame.tall_reach,
+                )
+            });
             if shadow_trace() {
                 info!(
                     "shadow-trace: static rebuild — {} tris ({} terrain) within {:.0}yd",
@@ -460,6 +542,8 @@ mod streamed_refresh_tests {
         video.world_shadows = false;
         app.insert_resource(video)
             .init_resource::<StaticGx>()
+            .init_resource::<crate::shadow_core::ShadowFrame>()
+            .init_resource::<Time<bevy::time::Real>>()
             .init_resource::<WorldLane>()
             .add_systems(Update, refresh_streamed_shadows);
         app.world_mut().clear_trackers();

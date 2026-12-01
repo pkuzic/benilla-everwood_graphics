@@ -57,9 +57,9 @@ pub use daylight::{
 pub use flicker::{flame_kind_for, flicker_seed, FlameFlicker, FlameKind, FlickerMod};
 pub use global_light::{
     interior_reach, m2_light_reach, new_shared_light_buffer, ClaimFade, DynamicInteriors,
-    FireLightGain, LightLane, LightLitRooms, LightReach, LightRooms, ResolvedPointLight,
-    ResolvedPointLights, RoomClaimTable, ShadowDistance, ShadowFilterGaussian, ShadowProxyLight,
-    SharedLightBuffer, SyntheticFireLight, WorldShadowActive,
+    ExtractedRoomClaims, FireLightGain, LightLane, LightLitRooms, LightReach, LightRooms,
+    ResolvedPointLight, ResolvedPointLights, RoomClaimTable, ShadowDistance, ShadowFilterGaussian,
+    ShadowProxyLight, SharedLightBuffer, SyntheticFireLight, WorldShadowActive,
 };
 // MONKEY (moon shadows): the night directional-shadow strength dial (`moonShadowStrength`), the
 // one resource the settings registry writes for this feature (`0` = the pre-feature night render),

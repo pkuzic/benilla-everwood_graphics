@@ -184,6 +184,27 @@ pub fn cast_pick_ray(
         .collect()
 }
 
+/// MONKEY (perf2 B3): [`cast_object_ray`]'s entity hits alone, nearest first: no entity-less
+/// [`PickSource`] (the retained static pass) and no blob member, the two kinds of hit that carry no
+/// entity. For a caller that only resolves `ObjectHit::entity`, it is the same answer without
+/// casting through every visible static cell.
+pub fn cast_entity_ray(
+    ray: Ray3d,
+    pickable: &HashSet<Entity>,
+    parts: &PickParts,
+    all_hits: bool,
+) -> Vec<(Entity, RayHit)> {
+    let mut hits: Vec<(Entity, RayHit)> = cast_pick_ray_impl(ray, pickable, parts, true, false)
+        .into_iter()
+        .filter(|(_, member, _)| member.is_none())
+        .map(|(e, _, hit)| (e, hit))
+        .collect();
+    if !all_hits {
+        hits.truncate(1);
+    }
+    hits
+}
+
 /// [`cast_pick_ray`]'s generous second pass, mouse pick only (the reference's resolve `0x7089c0`,
 /// pass 2): every vertex moves out along its authored normal, raw, a halo of 1 model-unit times
 /// the part's scale; a part without normals stays exact-only, and a [`PickBox`] grows by the same

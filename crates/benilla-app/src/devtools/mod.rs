@@ -31,7 +31,10 @@ impl Plugin for DevtoolsPlugin {
             )
             .add_systems(
                 EguiPrimaryContextPass,
-                (profiler::panel_ui, inspector::panel_ui),
+                (
+                    profiler::panel_ui,
+                    inspector::panel_ui.run_if(inspector::panel_open),
+                ),
             );
     }
 }

@@ -369,8 +369,8 @@ fn extract_effects(
             AssetEvent::LoadedWithDependencies { .. } => {}
         }
     }
-    meta.vertices.clear();
-    meta.vertices.extend(quads.verts.iter().copied());
+    // MONKEY (perf2 D3): the vertices arrive by swap ([`swap_effect_vertices`], after this), not
+    // by copy; the draws (a different record type, and few) are still copied.
     meta.draws.clear();
     meta.draws.extend(quads.draws.iter().map(|d| ExtractedDraw {
         cam: d.cam,
@@ -390,6 +390,39 @@ fn extract_effects(
         light: d.light.clone(),
         clip: d.clip,
     }));
+}
+
+/// MONKEY (perf2 D3): take the frame's vertex stream by swapping vectors with the main world's
+/// [`EffectQuads`], instead of copying every vertex at extract. The main world gets back last
+/// frame's render-side vector, which `begin_effect_frame` clears before any family writes (every
+/// writer runs `.after(begin_effect_frame)`). `WOW_PERF_FX_SWAP=0` copies, as before.
+fn swap_effect_vertices(
+    mut meta: ResMut<EffectMeta>,
+    mut main_world: ResMut<bevy::render::MainWorld>,
+    swap: Local<SwapSwitch>,
+) {
+    let Some(mut quads) = main_world.get_resource_mut::<EffectQuads>() else {
+        meta.vertices.clear();
+        return;
+    };
+    if swap.0 {
+        std::mem::swap(
+            meta.vertices.values_mut(),
+            &mut quads.bypass_change_detection().verts,
+        );
+    } else {
+        meta.vertices.clear();
+        meta.vertices.extend(quads.verts.iter().copied());
+    }
+}
+
+/// [`swap_effect_vertices`]'s kill switch, read once.
+struct SwapSwitch(bool);
+
+impl Default for SwapSwitch {
+    fn default() -> Self {
+        Self(crate::perf_switch::enabled("WOW_PERF_FX_SWAP"))
+    }
 }
 
 /// `$WOW_EFFECT_TRACE`'s name for a surface-decal draw, keyed on its sort rung, the one field
@@ -786,7 +819,10 @@ impl Plugin for EffectLanePlugin {
             .init_resource::<SpecializedRenderPipelines<EffectPipeline>>()
             .add_render_command::<Transparent3d, DrawEffects>()
             .add_systems(RenderStartup, init_effect_pipeline)
-            .add_systems(ExtractSchedule, extract_effects)
+            .add_systems(
+                ExtractSchedule,
+                (extract_effects, swap_effect_vertices).chain(),
+            )
             .add_systems(
                 Render,
                 (

@@ -127,9 +127,11 @@ pub(crate) struct GxSel {
     pub fog: Vec<bool>,
 }
 
-/// The published half the render world clones each frame. Regions sit behind `Arc`, so the clones
-/// are refcount bumps and the kill scan, the one writer, copies a region on write.
-#[derive(Clone, Default, Resource, ExtractResource)]
+/// The published half of [`super::StaticGx`]. Regions sit behind `Arc`, so clones are refcount
+/// bumps and the kill scan, the one writer, copies a region on write. MONKEY (perf2 D2): it reaches
+/// the render world as two resources, [`GxRegions`] (changes on streaming) and [`GxVisibility`]
+/// (changes whenever the camera moves), so a moving camera no longer re-clones the region maps.
+#[derive(Clone, Default)]
 pub(crate) struct GxWorld {
     pub cells: HashMap<(i32, i32), std::sync::Arc<GxCellDraw>>,
     /// This frame's doodad-phase draw list, near-first across cells and prop regions.
@@ -139,6 +141,49 @@ pub(crate) struct GxWorld {
     pub props: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
     /// This frame's per-group admission per WMO region; the node draws only admitted runs.
     pub visible_wmos: Vec<(Entity, GxSel)>,
+}
+
+/// MONKEY (perf2 D2): [`GxWorld`]'s region maps, published as one `Arc` that is replaced only when
+/// a map's membership or a region's `Arc` changes.
+#[derive(Default)]
+pub(crate) struct GxRegionMaps {
+    pub cells: HashMap<(i32, i32), std::sync::Arc<GxCellDraw>>,
+    pub wmos: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+    pub props: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+}
+
+/// MONKEY (perf2 D2): the extracted region maps; extracting it is one refcount bump.
+#[derive(Clone, Default, Resource, ExtractResource)]
+pub(crate) struct GxRegions(pub std::sync::Arc<GxRegionMaps>);
+
+/// MONKEY (perf2 D2): the extracted per-frame lists ([`GxWorld::visible`] and
+/// [`GxWorld::visible_wmos`]).
+#[derive(Clone, Default, Resource, ExtractResource)]
+pub(crate) struct GxVisibility {
+    pub visible: Vec<GxDoodadVis>,
+    pub visible_wmos: Vec<(Entity, GxSel)>,
+}
+
+/// MONKEY (perf2 D2): the render side's view of the two extracted halves, with [`GxWorld`]'s
+/// field names.
+struct GxView<'a> {
+    cells: &'a HashMap<(i32, i32), std::sync::Arc<GxCellDraw>>,
+    visible: &'a [GxDoodadVis],
+    wmos: &'a HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+    props: &'a HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+    visible_wmos: &'a [(Entity, GxSel)],
+}
+
+impl<'a> GxView<'a> {
+    fn new(regions: &'a GxRegions, vis: &'a GxVisibility) -> Self {
+        Self {
+            cells: &regions.0.cells,
+            visible: &vis.visible,
+            wmos: &regions.0.wmos,
+            props: &regions.0.props,
+            visible_wmos: &vis.visible_wmos,
+        }
+    }
 }
 
 use super::pool::GxTexturePool;
@@ -434,7 +479,7 @@ fn vertex_layout() -> VertexBufferLayout {
 
 /// Specialize the four pipelines for the world view, and assemble visible regions' GPU state.
 fn prepare_static_gx(
-    gx: Res<GxWorld>,
+    (regions, vis): (Res<GxRegions>, Res<GxVisibility>),
     mut cache: ResMut<GxGpuCache>,
     mut pool: ResMut<GxTexturePool>,
     // MONKEY (model relief): the statics' relief array (`relief.rs`).
@@ -454,6 +499,7 @@ fn prepare_static_gx(
 ) {
     let shadow_gaussian = shadow_filter.map_or(true, |f| f.0);
     let _t = super::gx_perf_guard(3);
+    let gx = GxView::new(&regions, &vis);
     let Some((view, msaa, _, _)) = views.iter().next() else {
         return;
     };
@@ -595,7 +641,7 @@ fn prepare_static_gx(
     // the bind-group / texture-array work over frames instead of one hitch. The cold start (a map
     // load, under `ASSEMBLE_WARM` cached regions) stays unlimited so the reveal never shows holes.
     let mut assemble_budget = assemble_budget(cache.cells.len() + cache.wmos.len() + cache.props.len());
-    for vis in &gx.visible {
+    for vis in gx.visible {
         match vis {
             GxDoodadVis::Cell(cell) => {
                 if cache.cells.contains_key(cell) {
@@ -649,7 +695,7 @@ fn prepare_static_gx(
             }
         }
     }
-    for (entity, _) in &gx.visible_wmos {
+    for (entity, _) in gx.visible_wmos {
         if cache.wmos.contains_key(entity) {
             continue;
         }
@@ -697,7 +743,7 @@ fn prepare_static_gx(
                 &render_queue,
             );
         };
-        for vis in &gx.visible {
+        for vis in gx.visible {
             match vis {
                 GxDoodadVis::Cell(cell) => {
                     if let (Some(gpu), Some(draw)) = (cache.cells.get_mut(cell), gx.cells.get(cell)) {
@@ -713,7 +759,7 @@ fn prepare_static_gx(
                 }
             }
         }
-        for (entity, _) in &gx.visible_wmos {
+        for (entity, _) in gx.visible_wmos {
             if let (Some(gpu), Some(draw)) = (cache.wmos.get_mut(entity), gx.wmos.get(entity)) {
                 sync(gpu, draw);
             }
@@ -722,7 +768,7 @@ fn prepare_static_gx(
 
     // The kill-bit sync: on a new bitmap revision, rewrite the kill column, re-upload and rebuild
     // the runs. A cell that changed out of view syncs on re-entry.
-    for vis in &gx.visible {
+    for vis in gx.visible {
         let GxDoodadVis::Cell(cell) = vis else {
             continue; // prop regions carry no faders
         };
@@ -757,12 +803,12 @@ fn prepare_static_gx(
         render_queue.write_buffer(&gpu.record_table, 0, bytemuck::cast_slice(&gpu.records));
         gpu.fog_applied.clone_from(&sel.fog);
     };
-    for (entity, sel) in &gx.visible_wmos {
+    for (entity, sel) in gx.visible_wmos {
         if let (Some(gpu), Some(draw)) = (cache.wmos.get_mut(entity), gx.wmos.get(entity)) {
             sync_fog(gpu, draw, sel);
         }
     }
-    for vis in &gx.visible {
+    for vis in gx.visible {
         let GxDoodadVis::Prop(entity, sel) = vis else {
             continue; // cell items are never on the interior lane
         };
@@ -1034,47 +1080,40 @@ fn kill_bit(killed: &[u64], i: usize) -> u32 {
 #[derive(Resource)]
 struct GxLightBind(BindGroup);
 
-/// MONKEY (room gate): the persistent room-claim storage buffer (group 2, binding 1). Written whole
-/// every frame from the extracted [`crate::lighting::RoomClaimTable`] — 32 KB since MONKEY (soft
-/// portal claims) widened the record from 8 to 32 words (the per-claim fade), one `write_buffer`,
-/// and the table is rebuilt from scratch by the packer anyway, so there is nothing cheaper to
-/// diff against. Persistent so the per-region bind groups that reference it never need rebuilding.
+/// MONKEY (room gate): the persistent room-claim storage buffer (group 2, binding 1), fed from the
+/// extracted [`crate::lighting::ExtractedRoomClaims`] (~219 KiB with the light grid). MONKEY (perf2
+/// D1): the main side publishes a new generation only when the packed words change, with the word
+/// range that changed; the next generation uploads that range alone, anything else (a new buffer,
+/// a skipped generation) the whole table. Persistent so the per-region bind groups that reference
+/// it never need rebuilding.
 #[derive(Resource)]
 struct GxRoomClaims(Buffer);
 
 fn prepare_room_claims(
     queue: Res<RenderQueue>,
     buffer: Option<Res<GxRoomClaims>>,
-    claims: Option<Res<crate::lighting::RoomClaimTable>>,
-    // MONKEY (torch lane perf): the words last actually uploaded, keyed by the buffer they went to.
-    mut last: Local<Option<(BufferId, Vec<u32>)>>,
+    claims: Option<Res<crate::lighting::ExtractedRoomClaims>>,
+    // The generation last uploaded, keyed by the buffer it went to.
+    mut last: Local<Option<(BufferId, u64)>>,
 ) {
     let (Some(buffer), Some(claims)) = (buffer, claims) else {
         return;
     };
-    // MONKEY (torch lane perf): skip the write when the table is bit-identical to what is already
-    // in the buffer. The packer does rebuild it from scratch every frame, but the RESULT is
-    // unchanged for as long as the player stands in one room with the same fixtures claiming it —
-    // which is most of the time indoors. A 32 KB `memcmp` costs a fraction of the 32 KB staging
-    // copy it saves, and the comparison is against what we WROTE, so it cannot disagree with the
-    // buffer's real contents.
     let id = buffer.0.id();
-    if last
-        .as_ref()
-        .is_some_and(|(b, w)| *b == id && w[..] == claims.0[..])
-    {
-        return;
+    let range = match *last {
+        Some((b, g)) if b == id && g == claims.generation => return,
+        Some((b, g)) if b == id && g.wrapping_add(1) == claims.generation => claims.dirty.clone(),
+        _ => 0..claims.words.len(),
+    };
+    let words = &claims.words[range.clone()];
+    if !words.is_empty() {
+        queue.write_buffer(
+            &buffer.0,
+            (range.start * std::mem::size_of::<u32>()) as u64,
+            bytemuck::cast_slice(words),
+        );
     }
-    queue.write_buffer(&buffer.0, 0, bytemuck::cast_slice(&claims.0[..]));
-    // Reuse the cache's allocation where there is one — this runs on a frame where the claims
-    // genuinely changed, and a fresh 32 KB `Vec` per such frame would be churn for nothing.
-    if let Some((b, w)) = last.as_mut() {
-        if *b == id {
-            w.copy_from_slice(&claims.0[..]);
-            return;
-        }
-    }
-    *last = Some((id, claims.0.to_vec()));
+    *last = Some((id, claims.generation));
 }
 
 fn prepare_view_bind(
@@ -1084,10 +1123,20 @@ fn prepare_view_bind(
     render_device: Res<RenderDevice>,
     light: Option<Res<crate::lighting::SharedLightBuffer>>,
     claims: Option<Res<GxRoomClaims>>,
+    existing: Option<Res<GxLightBind>>,
+    // MONKEY (perf2 D9): the two persistent buffers the current group binds.
+    mut bound: Local<Option<(BufferId, BufferId)>>,
 ) {
     let (Some(light), Some(claims)) = (light, claims) else {
         return;
     };
+    // MONKEY (perf2 D9): both buffers are persistent, so the group only changes when one of them
+    // is re-created; it was rebuilt every frame.
+    let ids = (light.0.id(), claims.0.id());
+    if existing.is_some() && *bound == Some(ids) {
+        return;
+    }
+    *bound = Some(ids);
     let layout = pipeline_cache.get_bind_group_layout(&pipes.light_layout);
     commands.insert_resource(GxLightBind(render_device.create_bind_group(
         "static_gx_light",
@@ -1251,7 +1300,10 @@ impl ViewNode for StaticGxNode {
         world: &'w World,
     ) -> Result<(), NodeRunError> {
         let _t = super::gx_perf_guard(4);
-        let gx = world.resource::<GxWorld>();
+        let gx = GxView::new(
+            world.resource::<GxRegions>(),
+            world.resource::<GxVisibility>(),
+        );
         if gx.visible.is_empty() && gx.visible_wmos.is_empty() {
             return Ok(());
         }
@@ -1272,12 +1324,12 @@ impl ViewNode for StaticGxNode {
         // WMO regions first, then the doodad phase near-first, the 1.12 client's WMO-then-doodad
         // drain order. Cells draw whole; a region draws only its admitted runs.
         let mut resolved: Vec<(&GxCellGpu, &GxCellDraw, Option<&GxSel>)> = Vec::new();
-        for (entity, sel) in &gx.visible_wmos {
+        for (entity, sel) in gx.visible_wmos {
             if let (Some(gpu), Some(draw)) = (cache.wmos.get(entity), gx.wmos.get(entity)) {
                 resolved.push((gpu, draw, Some(sel)));
             }
         }
-        for vis in &gx.visible {
+        for vis in gx.visible {
             match vis {
                 GxDoodadVis::Cell(cell) => {
                     if let (Some(gpu), Some(draw)) = (cache.cells.get(cell), gx.cells.get(cell)) {
@@ -1392,11 +1444,13 @@ pub(super) fn build(app: &mut App) {
     // The shader registers in `crate::shaders`: `embedded_asset!` prefixes by the calling file.
     // `publish_gx_world` mirrors `StaticGx`'s published half into this resource for extraction.
     app.add_plugins((
-        ExtractResourcePlugin::<GxWorld>::default(),
+        ExtractResourcePlugin::<GxRegions>::default(),
+        ExtractResourcePlugin::<GxVisibility>::default(),
         ExtractComponentPlugin::<StaticGxView>::default(),
         ExtractComponentPlugin::<StaticGxMirror>::default(),
     ));
-    app.init_resource::<GxWorld>();
+    app.init_resource::<GxRegions>()
+        .init_resource::<GxVisibility>();
     app.add_systems(Update, mark_world_camera);
     // MONKEY (torch shadows Phase 1): the depth-map targets + node (its own RenderStartup + graph
     // wiring). Built before we borrow the render app below — the two borrows are sequential.
@@ -1428,11 +1482,15 @@ pub(super) fn build(app: &mut App) {
         );
 }
 
-/// Copy the collector's published half into the extractable resource.
-pub(super) fn publish_gx_world(gx: Res<super::StaticGx>, mut out: ResMut<GxWorld>) {
+/// Copy the collector's published half into the extractable resources.
+pub(super) fn publish_gx_world(
+    gx: Res<super::StaticGx>,
+    mut regions: ResMut<GxRegions>,
+    mut vis: ResMut<GxVisibility>,
+) {
     let _t = super::gx_perf_guard(2);
     // Write only what changed: a write through `ResMut` marks the resource changed, which costs a
-    // full clone at extract. The maps hold `Arc`s, so identity is pointer identity.
+    // clone at extract. The maps hold `Arc`s, so identity is pointer identity.
     fn same_arcs<K: std::hash::Hash + Eq>(
         a: &HashMap<K, std::sync::Arc<GxCellDraw>>,
         b: &HashMap<K, std::sync::Arc<GxCellDraw>>,
@@ -1442,20 +1500,22 @@ pub(super) fn publish_gx_world(gx: Res<super::StaticGx>, mut out: ResMut<GxWorld
                 .all(|(k, v)| b.get(k).is_some_and(|w| std::sync::Arc::ptr_eq(v, w)))
     }
     let w = &gx.world;
-    if !same_arcs(&out.cells, &w.cells) {
-        out.cells.clone_from(&w.cells);
+    let r = &regions.0;
+    if !(same_arcs(&r.cells, &w.cells)
+        && same_arcs(&r.wmos, &w.wmos)
+        && same_arcs(&r.props, &w.props))
+    {
+        regions.0 = std::sync::Arc::new(GxRegionMaps {
+            cells: w.cells.clone(),
+            wmos: w.wmos.clone(),
+            props: w.props.clone(),
+        });
     }
-    if out.visible != w.visible {
-        out.visible.clone_from(&w.visible);
+    if vis.visible != w.visible {
+        vis.visible.clone_from(&w.visible);
     }
-    if !same_arcs(&out.wmos, &w.wmos) {
-        out.wmos.clone_from(&w.wmos);
-    }
-    if !same_arcs(&out.props, &w.props) {
-        out.props.clone_from(&w.props);
-    }
-    if out.visible_wmos != w.visible_wmos {
-        out.visible_wmos.clone_from(&w.visible_wmos);
+    if vis.visible_wmos != w.visible_wmos {
+        vis.visible_wmos.clone_from(&w.visible_wmos);
     }
 }
 
