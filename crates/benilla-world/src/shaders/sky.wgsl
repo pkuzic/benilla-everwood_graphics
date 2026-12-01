@@ -134,7 +134,10 @@ fn lightning_sky(dir: vec3<f32>) -> vec3<f32> {
     let c = max(dot(dir, normalize(sky.flash.xyz)), 0.0);
     let broad = pow(c, 5.0);
     let heart = pow(c, 48.0);
-    return vec3<f32>(0.6, 0.66, 1.0) * k * (broad * 0.5 + heart * 0.55);
+    // A wide wash over the whole half of the sky facing the strike, so the open sky under the
+    // cloud dome's rim lights with the clouds instead of leaving a dark band below them.
+    let wash = 0.3 * (0.35 + 0.65 * c);
+    return vec3<f32>(0.6, 0.66, 1.0) * k * (wash + broad * 0.5 + heart * 0.55);
 }
 
 @fragment
@@ -240,10 +243,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (sky.aurora.x > 0.0) {
         col = col + aurora_light(dir, sky_clock.x, sky.aurora.y) * sky.aurora.x;
     }
-    // MONKEY (weather 4): the lightning glow.
-    col = min(col + lightning_sky(dir), vec3<f32>(1.0));
     let rgb = fog_hook::fog_sky_horizon(
         col, sky.fog.rgb, dir, sky.mf_fog_b, sky.mf_fog_c, sky.mf_fog_d,
     );
-    return vec4<f32>(rgb, 1.0);
+    // MONKEY (weather 4): the lightning glow, AFTER the fog horizon: added before it, the low
+    // band was replaced by the (less lifted) fog colour and read as a hard dark band under the
+    // lit sky during a flash. Thinned a little below the horizon.
+    let glow_w = mix(0.6, 1.0, smoothstep(-0.1, 0.05, dir.y));
+    return vec4<f32>(min(rgb + lightning_sky(dir) * glow_w, vec3<f32>(1.0)), 1.0);
 }

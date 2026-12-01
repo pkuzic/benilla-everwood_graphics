@@ -52,6 +52,11 @@ impl LightningGlow {
 /// The afterglow after the last flicker, seconds, and its starting brightness.
 const AFTERGLOW_S: f32 = 0.2;
 const AFTERGLOW_PEAK: f32 = 0.4;
+/// How long a fresh bolt waits for its leader. The strike bumps `lightning_seq` on its first
+/// frame, but the leader flicker starts up to 0.1 s later (`storm::Lightning::strike`), so the
+/// strike frame often carries no flash yet; without the wait the unlit check cleared the new
+/// strands that same frame and about half the bolts never drew (only their flash showed).
+const LEADER_WAIT_S: f32 = 0.35;
 /// The bolt's distance and cloud-base height above the eye, yd.
 const BOLT_DIST: (f32, f32) = (150.0, 600.0);
 const BOLT_TOP: (f32, f32) = (150.0, 250.0);
@@ -83,6 +88,8 @@ struct Bolt {
     since_lit: f32,
     /// This frame's brightness, 0..1.
     vis: f32,
+    /// Seconds a fresh bolt still waits for its leader before the unlit check may clear it.
+    wait: f32,
     rng: u32,
     tex: Option<Handle<Image>>,
 }
@@ -95,6 +102,7 @@ impl Default for Bolt {
             seq: 0,
             since_lit: f32::INFINITY,
             vis: 0.0,
+            wait: 0.0,
             rng: 0x6A09_E667,
             tex: None,
         }
@@ -113,6 +121,23 @@ impl Bolt {
 
     fn range(&mut self, (lo, hi): (f32, f32)) -> f32 {
         lo + (hi - lo) * self.rand()
+    }
+
+    /// One frame of the brightness: the strike's flash, else the afterglow; clears the strands
+    /// once both are out, but never while a fresh bolt still waits for its leader.
+    fn advance(&mut self, flash: f32, dt: f32) {
+        self.wait = (self.wait - dt).max(0.0);
+        if flash > 0.03 {
+            self.since_lit = 0.0;
+            self.wait = 0.0;
+        } else {
+            self.since_lit += dt;
+        }
+        let after = AFTERGLOW_PEAK * (1.0 - self.since_lit / AFTERGLOW_S).max(0.0);
+        self.vis = flash.max(after);
+        if self.vis <= 0.0 && self.since_lit > AFTERGLOW_S && self.wait <= 0.0 {
+            self.strands.clear();
+        }
     }
 
     /// Midpoint displacement from `a` to `b`: each level splits every segment and pushes its
@@ -243,6 +268,7 @@ fn update_bolt(
             let far = view_dist.as_deref().map_or(far, |v| far.min(v.farclip));
             let fwd = cam_tf.forward().as_vec3();
             bolt.build(eye, fwd, far, super::storm::forced(), |p| heights.under(p));
+            bolt.wait = LEADER_WAIT_S;
             if let Some(main) = bolt.strands.first() {
                 let (top, end) = (main.pts[0], *main.pts.last().unwrap());
                 info!(
@@ -271,16 +297,7 @@ fn update_bolt(
         return;
     }
     let flash = weather.lightning;
-    if flash > 0.03 {
-        bolt.since_lit = 0.0;
-    } else {
-        bolt.since_lit += dt;
-    }
-    let after = AFTERGLOW_PEAK * (1.0 - bolt.since_lit / AFTERGLOW_S).max(0.0);
-    bolt.vis = flash.max(after);
-    if bolt.vis <= 0.0 && bolt.since_lit > AFTERGLOW_S {
-        bolt.strands.clear();
-    }
+    bolt.advance(flash, dt);
     // The glow: at the bolt's top for a close strike, the storm's low direction for a sheet.
     let (dir, k) = if !bolt.strands.is_empty() {
         ((bolt.top - eye).normalize_or(Vec3::Y), bolt.vis)
@@ -463,6 +480,27 @@ mod tests {
         for s in &b.strands[1..] {
             assert!(*s.gain.last().unwrap() < 0.01);
         }
+    }
+
+    #[test]
+    fn a_fresh_bolt_waits_for_its_late_leader() {
+        let mut b = Bolt::default();
+        b.build(Vec3::ZERO, Vec3::NEG_Z, 1500.0, true, |_| Some(0.0));
+        b.wait = LEADER_WAIT_S;
+        let dt = 1.0 / 60.0;
+        // The strike frame and the next few carry no flash yet: kept, but not drawn (vis 0).
+        for _ in 0..6 {
+            b.advance(0.0, dt);
+            assert!(!b.strands.is_empty(), "cleared before its leader");
+            assert_eq!(b.vis, 0.0);
+        }
+        b.advance(0.95, dt);
+        assert!(b.vis > 0.9 && !b.strands.is_empty());
+        // Flash out, afterglow out: gone.
+        for _ in 0..30 {
+            b.advance(0.0, dt);
+        }
+        assert!(b.strands.is_empty());
     }
 
     #[test]

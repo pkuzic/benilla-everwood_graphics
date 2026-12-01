@@ -84,8 +84,15 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     if (cfx.flash.w > 0.0) {
         let dir = normalize(in.world_position.xyz - view.world_position.xyz);
         let c = max(dot(dir, normalize(cfx.flash.xyz)), 0.0);
-        let g = cfx.flash.w * (pow(c, 4.0) * 0.75 + pow(c, 30.0) * 0.6);
-        rgb = min(rgb + vec3<f32>(0.62, 0.68, 1.0) * g * (0.45 + 0.55 * a), vec3<f32>(1.0));
+        let g = cfx.flash.w * (pow(c, 4.0) * 0.5 + pow(c, 30.0) * 0.6);
+        // A cloud never ends darker than the lit sky behind it (sky.wgsl `lightning_sky`): a dense
+        // cloud in front of the glowing sky blob otherwise read as a dark smudge with a hard band
+        // at the dome's ring.
+        let sky_g = cfx.flash.w
+            * (0.3 * (0.35 + 0.65 * c) + pow(c, 5.0) * 0.5 + pow(c, 48.0) * 0.55);
+        let lift = vec3<f32>(0.62, 0.68, 1.0) * g * (0.45 + 0.55 * a);
+        let floor_rgb = vec3<f32>(0.6, 0.66, 1.0) * sky_g * 1.05;
+        rgb = min(max(rgb + lift, rgb + floor_rgb), vec3<f32>(max(1.0, max(floor_rgb.b, 1.0))));
     }
 #ifdef VERTEX_COLORS
     a *= in.color.a; // the dome's rim fade (ring alphas)
