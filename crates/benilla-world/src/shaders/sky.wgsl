@@ -32,6 +32,8 @@ struct SkyColors {
     mf_fog_b: vec4<f32>,
     mf_fog_c: vec4<f32>,
     mf_fog_d: vec4<f32>,
+    // MONKEY (ambient): x = aurora strength (0 = none), y = the night's seed (0..1), zw reserved.
+    aurora: vec4<f32>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> sky: SkyColors;
 // MONKEY (polish): x = the sky clock (s, wrapped at a day), written per frame outside the material.
@@ -58,6 +60,54 @@ fn warp_one(base: vec3<f32>, g: f32, s: f32) -> vec3<f32> {
         return mix(base, sky.sky1.rgb, (1.0 - g) * s2);
     }
     return mix(mix(base, sky.sky1.rgb, s), sky.sky0.rgb, 0.7 * (-g) * s2);
+}
+
+// MONKEY (ambient): the aurora curtain. A ribbon folding across the sky, sampled on stacked
+// horizontal planes so it hangs as a curtain: green-cyan at its sharp lower edge, a magenta fringe
+// on top, drifting rays along it. Returns linear-ish additive light (gamma callers scale it).
+fn aurora_hash(n: f32) -> f32 {
+    return fract(sin(n * 12.9898) * 43758.5453);
+}
+
+fn aurora_noise(x: f32) -> f32 {
+    let i = floor(x);
+    let f = x - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(aurora_hash(i), aurora_hash(i + 1.0), u);
+}
+
+fn aurora_light(dir: vec3<f32>, t: f32, seed: f32) -> vec3<f32> {
+    if (dir.y <= 0.03) {
+        return vec3<f32>(0.0);
+    }
+    let ang = seed * 6.2831853;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    var acc = vec3<f32>(0.0);
+    let steps = 16;
+    for (var i = 0; i < steps; i = i + 1) {
+        let fi = f32(i) / f32(steps - 1);
+        // The plane's height above the eye, in units of the ribbon's distance scale.
+        let h = 1.0 + fi * 1.7;
+        let q = dir.xz * (h / dir.y);
+        let r = vec2<f32>(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
+        // The ribbon: ~4 units out, folding slowly; the folds lean a little with height.
+        let curve = 4.2 + 1.3 * sin(r.x * 0.33 + t * 0.021 + seed * 11.0)
+            + 0.55 * sin(r.x * 0.87 - t * 0.037 + seed * 5.0) + fi * 0.25;
+        let d = r.y - curve;
+        let ribbon = exp(-d * d * 3.0);
+        // Rays drifting along the ribbon, slow pulsing.
+        let rays = 0.3 + 0.7 * aurora_noise(r.x * 2.7 + t * 0.12 + seed * 31.0)
+            * (0.55 + 0.45 * aurora_noise(r.x * 0.6 - t * 0.045 + 7.0));
+        let ends = 1.0 - smoothstep(9.0, 15.0, abs(r.x));
+        let green = mix(vec3<f32>(0.10, 1.00, 0.45), vec3<f32>(0.12, 0.80, 0.95), smoothstep(0.1, 0.55, fi));
+        let col = mix(green, vec3<f32>(0.80, 0.18, 0.75), smoothstep(0.55, 1.0, fi));
+        // Bright sharp base, fading up the curtain; the magenta top stays faint.
+        let w = exp(-fi * 2.2) + 0.12;
+        acc += col * (ribbon * rays * ends * w);
+    }
+    let horizon = smoothstep(0.03, 0.2, dir.y);
+    return acc * (2.2 / f32(steps)) * horizon;
 }
 
 @fragment
@@ -134,6 +184,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         // Night sky: stars and the Milky Way, fixed to world directions, thinned toward the
         // horizon. The cloud dome draws over this, so clouds hide it where they stand.
+        // MONKEY (ambient): the aurora, over the gradient and under the stars and clouds.
+        if (sky.aurora.x > 0.0) {
+            lin += aurora_light(dir, sky_clock.x, sky.aurora.y) * sky.aurora.x;
+        }
         let night = sky.fx.z;
         // The pixel's size in star-grid units; derivatives stay in uniform control flow.
         let px = length(fwidth(dir)) * sky_fx::STAR_GRID * 0.5;
@@ -153,6 +207,10 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // Raw gamma out: the reference draws the sky as raw DBC bytes, sRGB off (`0x6d4940`).
     // MONKEY (fog): Modern eases the low band into the world's far fog colour after the Classic
     // gradient (Enhanced/High mixes it in above); Classic fog returns `col` unchanged.
+    // MONKEY (ambient): the aurora on the Classic gradient, in gamma (a softer gain).
+    if (sky.aurora.x > 0.0) {
+        col = col + aurora_light(dir, sky_clock.x, sky.aurora.y) * (0.6 * sky.aurora.x);
+    }
     let rgb = fog_hook::fog_sky_horizon(
         col, sky.fog.rgb, dir, sky.mf_fog_b, sky.mf_fog_c, sky.mf_fog_d,
     );

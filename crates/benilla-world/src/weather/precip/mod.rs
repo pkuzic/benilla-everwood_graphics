@@ -22,12 +22,14 @@ mod mist;
 mod near; // MONKEY (blizzard): the near-field flake layer
 mod pool;
 mod render;
+mod sand; // MONKEY (storms): the sandstorm's blowing grains
 mod wind;
 use census::{census, profile};
 use mist::{push_mist, run_mist, Mist};
 use near::{run_near, NearField};
 use pool::{run_kind, HeightCache, Pool, SnowDrive};
 use render::{push_flakes, push_near_flakes, push_patters, push_streaks, FlakeView};
+use sand::{push_sand, run_sand, SandField};
 pub(crate) use wind::{wow_azimuth_to_bevy, WeatherWind};
 
 // ===== The reference's constants =====
@@ -161,6 +163,8 @@ pub(super) struct Precip {
     mist: Mist,
     /// MONKEY (blizzard): the near-field flakes.
     near: NearField,
+    /// MONKEY (storms): the blowing sand.
+    sand: SandField,
     rng: u32,
 }
 
@@ -230,6 +234,7 @@ fn setup_precip(
         snow: Pool::default(),
         mist: Mist::default(),
         near: NearField::default(),
+        sand: SandField::default(),
         rng: 0x9E37_79B9,
     });
 }
@@ -280,6 +285,7 @@ fn simulate_precip(
         snow,
         mist,
         near,
+        sand,
         rng,
     } = precip;
     // MONKEY (blizzard): the modern snow's wind, rate and fall boosts; `None` = the 1.12 kernel.
@@ -310,6 +316,8 @@ fn simulate_precip(
         dt,
         cam_pos,
         None,
+        // MONKEY (storms): heavy rain slants on the storm wind (zero under `WOW_STORMS=0`).
+        weather.rain_wind,
     );
     run_kind(
         snow,
@@ -324,6 +332,7 @@ fn simulate_precip(
         dt,
         cam_pos,
         drive,
+        Vec3::ZERO,
     );
     // MONKEY (blizzard): the near field, on the snow's cast plane so the height cache is shared.
     run_near(
@@ -331,6 +340,20 @@ fn simulate_precip(
         weather.snow_blizzard,
         weather.snow_storm(),
         weather.snow_wind,
+        &mut heights,
+        &spatial,
+        &filter,
+        rng,
+        dt,
+        cam_pos,
+        cam_pos.y + SNOW_Z_OFF,
+    );
+    // MONKEY (storms): the blowing sand, on the same cast plane.
+    run_sand(
+        sand,
+        weather.sand_light,
+        weather.sand_storm,
+        weather.sand_wind,
         &mut heights,
         &spatial,
         &filter,
@@ -350,7 +373,7 @@ fn simulate_precip(
         && time.elapsed_secs().fract() < dt
     {
         debug!(
-            "weather pools: rain {} (+{} pipe, +{} ground) snow {} (+{} pipe, +{} ground, +{} near), density {:.2}",
+            "weather pools: rain {} (+{} pipe, +{} ground) snow {} (+{} pipe, +{} ground, +{} near) sand {}, density {:.2}",
             rain.drops.len(),
             rain.pending_len(),
             rain.patters.len(),
@@ -358,6 +381,7 @@ fn simulate_precip(
             snow.pending_len(),
             snow.patters.len(),
             near.len(),
+            sand.len(),
             weather.effect_density,
         );
         // Where the drops are: split along the motion heading, or the view heading when standing.
@@ -484,6 +508,25 @@ fn push_precip(
                 ..spec(&assets.flake, EffectBlend::Alpha, EffectFog::Off)
             },
         );
+        // MONKEY (storms): the blowing sand, its own draw on the same texture and state.
+        if precip.sand.len() > 0 {
+            let start = quads.begin();
+            push_sand(
+                &mut quads.verts,
+                &precip.sand,
+                weather.sand_wind,
+                weather.sand_storm,
+                sand_color(&lighting),
+                view,
+            );
+            quads.commit_quads(
+                start,
+                EffectDrawSpec {
+                    cam_relative: true,
+                    ..spec(&assets.flake, EffectBlend::Alpha, EffectFog::Off)
+                },
+            );
+        }
     }
     let start = quads.begin();
     push_mist(
@@ -501,6 +544,52 @@ fn push_precip(
     );
 }
 
+/// MONKEY (storms): the dust tint lit by the frame's light: the tint at the brightness of ambient
+/// plus half the sun, leaned toward the (sand-tinted) fog colour so far grains melt into it.
+fn sand_color(l: &WowLighting) -> [f32; 3] {
+    let lum = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let bright = (lum(l.ambient) + 0.5 * lum(l.diffuse)).clamp(0.06, 1.0) * 1.15;
+    let tint = mist::SAND_TINT.map(|c| (c * bright).min(1.0));
+    [0, 1, 2].map(|i| tint[i] + (l.fog_color[i] - tint[i]) * 0.35)
+}
+
+/// MONKEY (storms): rain on the lens: the rain's effect density, outdoors under open sky (the
+/// shelter grid at the eye), with the eye out of the water; eased so a roof edge fades it.
+fn gate_lens_rain(
+    time: Res<Time>,
+    indoors: Res<WeatherIndoors>,
+    shelter: Option<Res<super::shelter::ShelterGrid>>,
+    eye_liquid: crate::liquid::EyeLiquid,
+    cam: Query<&GlobalTransform, With<WorldCamera>>,
+    mut weather: ResMut<WeatherState>,
+) {
+    if !weather.storms_on {
+        if weather.lens_rain != 0.0 {
+            weather.lens_rain = 0.0;
+        }
+        return;
+    }
+    let open = match cam.single() {
+        Ok(t) => {
+            1.0 - shelter
+                .as_ref()
+                .map_or(0.0, |s| s.shelter_at(t.translation() + Vec3::Y * 0.5))
+        }
+        Err(_) => 0.0,
+    };
+    let target = if indoors.0 || eye_liquid.submersion().any() {
+        0.0
+    } else {
+        weather.density_for(WeatherKind::Rain) * open
+    };
+    let k = 1.0 - (-time.delta_secs() / 0.6).exp();
+    let next = weather.lens_rain + (target - weather.lens_rain) * k;
+    let next = if next < 1e-3 && target == 0.0 { 0.0 } else { next };
+    if next != weather.lens_rain {
+        weather.lens_rain = next;
+    }
+}
+
 pub(super) fn register(app: &mut App) {
     app.init_resource::<WeatherWind>()
         .init_resource::<HeightCache>()
@@ -513,6 +602,9 @@ pub(super) fn register(app: &mut App) {
                 simulate_precip
                     .after(WeatherTick)
                     .after(gate_weather_indoors),
+                gate_lens_rain
+                    .after(WeatherTick)
+                    .after(gate_weather_indoors), // MONKEY (storms)
             ),
         )
         // The stream push: PostUpdate after the frame's clear (the sim ran in Update).

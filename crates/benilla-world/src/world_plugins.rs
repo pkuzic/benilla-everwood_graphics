@@ -88,8 +88,12 @@ impl PluginGroup for WorldPlugins {
             .add(crate::clouds::CloudsPlugin)
             // Weather (`SMSG_WEATHER`): the storm light blend and precipitation.
             .add(crate::weather::WeatherPlugin)
+            // MONKEY (ambient): zone/game-clock ambience (fog, ash, dust, leaves, aurora).
+            .add(crate::ambient::AmbientPlugin)
             // MONKEY (wind): one weather-fed field shared by foliage and future water/cloud lanes.
             .add(crate::wind::WindPlugin)
+            // MONKEY (snow cover): fresh snow settling on up-facing ground (MonkeyFrame `snow`).
+            .add(crate::snow_cover::SnowCoverPlugin)
             // The sun disc and glow halo (`CSky::Render`).
             .add(crate::sun::SunPlugin)
             // The interior classifier: M2 entities in a WMO room lit off its baked floor colour.

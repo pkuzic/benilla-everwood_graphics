@@ -243,6 +243,12 @@ pub(super) fn update_fog_model(
         band.sun_rgb = mix3(band.sun_rgb, lighting.fog_color, w);
         band.end_rgb = mix3(band.end_rgb, lighting.fog_color, w);
     }
+    // MONKEY (storms): a sandstorm veils the sun lobe (warm, weak) and the far fog is the dust.
+    if let Some(w) = weather.as_ref().map(|w| w.sand_storm * 0.9).filter(|w| *w > 0.0) {
+        band.sun_strength *= 1.0 - 0.5 * w;
+        band.sun_rgb = mix3(band.sun_rgb, lighting.fog_color, 0.6 * w);
+        band.end_rgb = mix3(band.end_rgb, lighting.fog_color, w);
+    }
     let mut next = *frame;
     fill_frame(&mut next, setting.0, &lighting, &band);
     // MONKEY (leftovers): a `0x10` skybox fades the sun-fog lobe out by its weight.

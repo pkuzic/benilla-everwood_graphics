@@ -438,6 +438,7 @@ mod ordering_tests {
                 "the celestial follows: PostUpdate, BillboardPlace",
             ),
             ("weather/precip/mod.rs", "push_precip: PostUpdate"),
+            ("ambient/particles.rs", "push_ambient: PostUpdate, .after(begin_effect_frame)"),
             // MONKEY (fog)
             (
                 "lighting/fog_model.rs",

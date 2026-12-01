@@ -63,6 +63,13 @@ pub(crate) struct BreathEnv {
     stale_at: f32,
 }
 
+impl BreathEnv {
+    /// MONKEY (breath): the unit stands in a cold area (AreaTable flag or a named cold zone).
+    pub(super) fn is_cold(&self) -> bool {
+        self.kind == Breath::Cold
+    }
+}
+
 /// When each unit's last puff started: the overlap guard.
 #[derive(Resource, Default)]
 pub(super) struct LastPuff(EntityHashMap<f32>);
@@ -90,8 +97,17 @@ pub(super) fn classify_breath(
         } else {
             world.area_id_under(transform.translation())
         };
+        // MONKEY (breath): the named cold zones count too, whatever their AreaTable flag says.
         let kind = match area {
-            Some(id) if areas.0.is_cold(id) => Breath::Cold,
+            Some(id)
+                if areas.0.is_cold(id)
+                    || areas
+                        .0
+                        .top_zone(id)
+                        .is_some_and(|z| super::breath_puff::COLD_ZONES.contains(&z)) =>
+            {
+                Breath::Cold
+            }
             _ => Breath::None,
         };
         // try_insert: a streamed unit can despawn before the commands apply.
@@ -114,6 +130,7 @@ pub(super) fn fire_breath(
     creatures: Option<Res<Creatures>>,
     mut last: ResMut<LastPuff>,
     mut fx: MessageWriter<SpellKitFx>,
+    modern: Res<super::breath_puff::ModernBreathUnits>,
 ) {
     if events.is_empty() {
         return;
@@ -142,6 +159,10 @@ pub(super) fn fire_breath(
         let mut root = ev.entity;
         while let Ok(child_of) = parents.get(root) {
             root = child_of.parent();
+        }
+        // MONKEY (breath): a unit the modern puffs already breathe for takes no second puff.
+        if modern.0.contains(&root) {
+            continue;
         }
         let Ok((store, env)) = roots.get(root) else {
             continue;
@@ -191,6 +212,7 @@ pub(super) fn fire_breath(
 /// The overlap guard's resource; the systems run in `creature_anim`'s own chain.
 pub(super) fn register(app: &mut App) {
     app.init_resource::<LastPuff>();
+    super::breath_puff::register(app); // MONKEY (breath)
 }
 
 #[cfg(test)]

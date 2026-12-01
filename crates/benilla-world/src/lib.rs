@@ -101,6 +101,8 @@ pub mod testing {
     }
 }
 
+// MONKEY (ambient): zone/clock ambience (ground fog, ash, dust, leaves, aurora), not weather.
+pub mod ambient;
 pub mod art_scope;
 pub mod assets;
 pub mod bgwin;
@@ -166,6 +168,7 @@ pub mod water_fx;
 pub use water_fx::{WaterFoamKind, WaterFoamSpawn}; // MONKEY: plugin foam messages.
 pub mod wdl;
 pub mod weather;
+pub mod snow_cover; // MONKEY (snow cover): fresh-snow accumulation for the surface shaders
 pub mod wind; // MONKEY (wind): shared stateless gust/veer field and foliage quality gate
 pub mod wmo_portal;
 pub mod world_census;

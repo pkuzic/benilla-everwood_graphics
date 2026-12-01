@@ -82,15 +82,50 @@ const SPIN_ALPHA_BLIZZARD: f32 = 0.75;
 /// at the same brightness, so night spindrift does not glow).
 const SPIN_WHITEN: f32 = 0.6;
 
+// ===== MONKEY (storms): sand dust sheets (sand with `WOW_STORMS` on) =====
+/// Sand mist rate gain (nodes/s at density 1, before the storm boost) and its density knee.
+const SAND_Q: f32 = 40.0;
+const SAND_KNEE: f32 = 0.04;
+/// The rate's storm gain, `1 + this·storm`, and the extra puffs over [`MIST_CAP`] at storm 1.
+const SAND_STORM_RATE: f32 = 3.0;
+const SAND_CAP_EXTRA: f32 = 192.0;
+/// Puff floor and vertical scatter, light → storm: low rolling sheets.
+const SAND_FLOOR: (f32, f32) = (3.0, 1.2);
+const SAND_EXT_Z: (f32, f32) = (10.0, 6.0);
+/// Near alpha ramp start and the alpha gain, light → storm: faint wisps, then a wall.
+const SAND_ALPHA_NEAR: (f32, f32) = (5.0, 2.0);
+const SAND_ALPHA: (f32, f32) = (0.35, 0.8);
+/// Puff half-size at storm 1 (the reference's 6 calm): billowing sheets.
+const SAND_HALF_STORM: f32 = 10.0;
+/// The dust tint (gamma) the puff colour leans to from the fog colour, at the fog's brightness.
+pub(super) const SAND_TINT: [f32; 3] = [0.78, 0.6, 0.4];
+const SAND_TINT_W: f32 = 0.6;
+
 /// MONKEY (blizzard): is this frame's mist the modern spindrift.
 fn spindrift(weather: &WeatherState) -> bool {
     weather.blizzard_on && weather.effect_kind == WeatherKind::Snow
+}
+
+/// MONKEY (storms): is this frame's mist the sand dust sheets.
+fn sanddrift(weather: &WeatherState) -> bool {
+    weather.storms_on && weather.effect_kind == WeatherKind::Sand
+}
+
+/// MONKEY (storms): the sand look's strength: the storm, with light sand counting a little.
+fn sand_b(weather: &WeatherState) -> f32 {
+    weather.sand_storm.max(weather.sand_light * 0.25)
+}
+
+fn lerp_pair((a, b): (f32, f32), t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 /// MONKEY (blizzard): the node cap this frame.
 fn mist_cap(weather: &WeatherState) -> usize {
     if spindrift(weather) {
         MIST_CAP + (SPIN_CAP_EXTRA * weather.snow_blizzard).round() as usize
+    } else if sanddrift(weather) {
+        MIST_CAP + (SAND_CAP_EXTRA * weather.sand_storm).round() as usize
     } else {
         MIST_CAP
     }
@@ -181,9 +216,17 @@ pub(super) fn run_mist(
     // Sand takes the rain law here; the reference's sand mist has no 0.5 knee, no ×2 and a
     // 15/4.5 radius.
     let spin = spindrift(weather); // MONKEY (blizzard)
+    let sand = sanddrift(weather); // MONKEY (storms)
     let b = if spin { weather.snow_blizzard } else { 0.0 };
+    let sb = if sand { sand_b(weather) } else { 0.0 };
     let cap = mist_cap(weather);
-    let rate = if spin {
+    let rate = if sand {
+        // MONKEY (storms): from a faint knee, boosted by the storm.
+        ((weather.effect_density - SAND_KNEE) / (1.0 - SAND_KNEE)).max(0.0)
+            * weather.density_gain()
+            * SAND_Q
+            * (1.0 + SAND_STORM_RATE * weather.sand_storm)
+    } else if spin {
         // MONKEY (blizzard): from density 0.3, boosted by the blizzard.
         ((weather.effect_density - SPIN_KNEE) / (1.0 - SPIN_KNEE)).max(0.0)
             * weather.density_gain()
@@ -196,18 +239,27 @@ pub(super) fn run_mist(
     };
     mist.budget = accrue_capped(mist.budget, rate, dt, cap);
     let yaw = wind.mist_yaw();
-    let floor = MIST_FLOOR + (SPIN_FLOOR_BLIZZARD - MIST_FLOOR) * b;
-    let ext_z = MIST_EXT_Z + (SPIN_EXT_Z_BLIZZARD - MIST_EXT_Z) * b;
+    let (floor, ext_z) = if sand {
+        (lerp_pair(SAND_FLOOR, sb), lerp_pair(SAND_EXT_Z, sb))
+    } else {
+        (
+            MIST_FLOOR + (SPIN_FLOOR_BLIZZARD - MIST_FLOOR) * b,
+            MIST_EXT_Z + (SPIN_EXT_Z_BLIZZARD - MIST_EXT_Z) * b,
+        )
+    };
     while mist.budget >= 1.0 && mist.nodes.len() < cap {
         mist.budget -= 1.0;
-        let (dir, mut pos) = if spin {
+        let (dir, mut pos) = if spin || sand {
+            // MONKEY (storms): sand rides the sand wind the same way, rising less.
+            let gust = if sand { weather.sand_wind } else { weather.snow_wind };
+            let lift = if sand { 0.4 } else { 1.0 - 0.7 * b };
             // MONKEY (blizzard): carried by the snow wind, born upwind by half its travel.
             let k = SPIN_K_BASE + SPIN_K_SPAN * rand01(rng);
             let ja = rand01(rng) * std::f32::consts::TAU;
             let rise = MIST_DIR_Z_BASE + (rand01(rng) - 0.5) * MIST_DIR_Z_SCALE;
-            let dir = weather.snow_wind * k
+            let dir = gust * k
                 + Vec3::new(ja.cos(), 0.0, ja.sin()) * SPIN_JITTER
-                + Vec3::Y * rise * (1.0 - 0.7 * b);
+                + Vec3::Y * rise * lift;
             let place = Vec3::new(
                 (rand01(rng) - 0.5) * MIST_EXT_XY,
                 (rand01(rng) - 0.5) * ext_z,
@@ -295,14 +347,32 @@ pub(super) fn push_mist(
     fog_color: [f32; 3],
     weather: &WeatherState,
 ) {
-    let r = cam_right * MIST_HALF;
-    let u = cam_up * MIST_HALF;
+    // MONKEY (storms): sand sheets grow with the storm, come nearer and take the dust tint.
+    let sand = sanddrift(weather);
+    let sb = if sand { sand_b(weather) } else { 0.0 };
+    let half = if sand {
+        MIST_HALF + (SAND_HALF_STORM - MIST_HALF) * sb
+    } else {
+        MIST_HALF
+    };
+    let r = cam_right * half;
+    let u = cam_up * half;
     // MONKEY (blizzard): spindrift is whiter, comes nearer and is a little thinner per puff.
     let spin = spindrift(weather);
     let b = if spin { weather.snow_blizzard } else { 0.0 };
-    let alpha_near = MIST_ALPHA_NEAR + (SPIN_ALPHA_NEAR_BLIZZARD - MIST_ALPHA_NEAR) * b;
-    let alpha_gain = 1.0 + (SPIN_ALPHA_BLIZZARD - 1.0) * b;
-    let color = if spin {
+    let (alpha_near, alpha_gain) = if sand {
+        (lerp_pair(SAND_ALPHA_NEAR, sb), lerp_pair(SAND_ALPHA, sb))
+    } else {
+        (
+            MIST_ALPHA_NEAR + (SPIN_ALPHA_NEAR_BLIZZARD - MIST_ALPHA_NEAR) * b,
+            1.0 + (SPIN_ALPHA_BLIZZARD - 1.0) * b,
+        )
+    };
+    let color = if sand {
+        let top = fog_color[0].max(fog_color[1]).max(fog_color[2]);
+        let tint = SAND_TINT.map(|c| c * top / SAND_TINT[0]);
+        [0, 1, 2].map(|i| fog_color[i] + (tint[i] - fog_color[i]) * SAND_TINT_W)
+    } else if spin {
         let top = fog_color[0].max(fog_color[1]).max(fog_color[2]);
         fog_color.map(|c| c + (top - c) * SPIN_WHITEN)
     } else {

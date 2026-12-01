@@ -134,6 +134,7 @@ mod tests {
                     land_y: -10.0,
                     cell: (0, 0),
                     age: fallen / vz,
+                    wind_k: 0.0,
                 }
             })
             .collect()

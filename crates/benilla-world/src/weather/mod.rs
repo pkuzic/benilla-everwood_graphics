@@ -17,6 +17,7 @@ use crate::dev_state::DebugState;
 
 mod precip;
 mod snow; // MONKEY (blizzard): the snow visibility curve, blizzard factor and gusting wind
+mod storm; // MONKEY (storms): sandstorm + thunderstorm factors, storm winds, lightning
 pub mod shelter; // MONKEY (rainshelter): the rain-occlusion height map the wet lane reads
 mod wetness; // MONKEY (wet): surface wetness + the rain-ripple clock -> MonkeyFrame wet0
 pub use wetness::{RainSurfaces, Wetness};
@@ -127,6 +128,35 @@ pub struct WeatherState {
     /// The gusting snow wind, Bevy planar yd/s; zero without snow.
     pub snow_wind: Vec3,
     snow_wind_model: snow::SnowWind,
+    // ===== MONKEY (storms): all zero under `WOW_STORMS=0` =====
+    /// `WOW_STORMS` is not `0`: the sandstorm, thunderstorm, rain lens and muffled rain run.
+    pub storms_on: bool,
+    /// Channel A as seen by sand / rain, decaying 0.1/s off type like `snow_a`.
+    sand_a: f32,
+    rain_a: f32,
+    /// The heavy sandstorm factor `smoothstep(0.5, 0.95, sand A)` times the extras gain.
+    pub sand_storm: f32,
+    /// Light-sand presence `smoothstep(0.25, 0.4, sand A)` times the extras gain.
+    pub sand_light: f32,
+    /// The gusting sand wind, Bevy planar yd/s; zero without sand.
+    pub sand_wind: Vec3,
+    sand_wind_model: snow::SnowWind,
+    /// The heavy-rain factor `smoothstep(0.62, 0.9, rain A)` times the extras gain.
+    pub rain_storm: f32,
+    /// The gusting rain wind that slants the streaks, Bevy planar yd/s.
+    pub rain_wind: Vec3,
+    rain_wind_model: snow::SnowWind,
+    /// The lightning flash this frame, 0..1 (thunderstorm only).
+    pub lightning: f32,
+    /// The strike's direction (Bevy, above the horizon).
+    pub lightning_dir: Vec3,
+    /// Bumped once per thunder clap; the clap's gain 0..1 (1 = close).
+    pub thunder_seq: u32,
+    pub thunder_gain: f32,
+    lightning_model: storm::Lightning,
+    /// Rain on the camera lens, 0..1: rain outdoors, under open sky, eye not under water. Written
+    /// by the precip gate after the interior pass.
+    pub lens_rain: f32,
 }
 
 /// The `weatherDensity` quality table (`0x67b870`): the spawn-rate gain `K` in `rate = K·P·grade`.
@@ -151,6 +181,22 @@ impl Default for WeatherState {
             snow_light: 0.0,
             snow_wind: Vec3::ZERO,
             snow_wind_model: snow::SnowWind::new(),
+            storms_on: storm::storms_enabled(),
+            sand_a: 0.0,
+            rain_a: 0.0,
+            sand_storm: 0.0,
+            sand_light: 0.0,
+            sand_wind: Vec3::ZERO,
+            sand_wind_model: snow::SnowWind::new(),
+            rain_storm: 0.0,
+            rain_wind: Vec3::ZERO,
+            rain_wind_model: snow::SnowWind::new(),
+            lightning: 0.0,
+            lightning_dir: Vec3::Y,
+            thunder_seq: 0,
+            thunder_gain: 0.0,
+            lightning_model: storm::Lightning::new(),
+            lens_rain: 0.0,
         }
     }
 }
@@ -216,6 +262,51 @@ impl WeatherState {
             snow::blizzard(self.snow_a),
             self.snow_a > 0.25,
         );
+    }
+
+    /// MONKEY (storms): the sand and heavy-rain factors, their winds and the lightning, once per
+    /// frame after `resolve`. Returns `Some(is_sheet)` on a strike frame, for the dump.
+    fn resolve_storms(&mut self, dt: f32) -> Option<bool> {
+        if !self.storms_on {
+            return None;
+        }
+        let a = self.intensity_a;
+        let follow = |prev: f32, on: bool| {
+            if on {
+                a
+            } else {
+                (prev - 0.1 * dt).max(0.0).min(a)
+            }
+        };
+        self.sand_a = follow(self.sand_a, self.effect_kind == WeatherKind::Sand);
+        self.rain_a = follow(self.rain_a, self.effect_kind == WeatherKind::Rain);
+        let gain = snow::extras_gain(self.weather_density);
+        let (sand_light, sand_heavy) = (storm::sand_light(self.sand_a), storm::sand_heavy(self.sand_a));
+        self.sand_storm = sand_heavy * gain;
+        self.sand_light = sand_light * gain;
+        self.sand_wind = self.sand_wind_model.step(
+            dt,
+            (self.sand_a > 0.25).then(|| storm::sand_wind_drive(sand_light, sand_heavy)),
+        );
+        let rain_heavy = storm::rain_heavy(self.rain_a);
+        self.rain_storm = rain_heavy * gain;
+        self.rain_wind = self
+            .rain_wind_model
+            .step(dt, (self.rain_a > 0.3).then(|| storm::rain_wind_drive(rain_heavy)));
+        // Lightning keys on the live rain only (a type change stops new strikes at once) and is
+        // off at `weatherDensity 0` with the other extras.
+        let level = if self.effect_kind == WeatherKind::Rain && a >= storm::THUNDER_A && gain > 0.0
+        {
+            snow::smoothstep(storm::THUNDER_A - 0.05, 0.9, a)
+        } else {
+            0.0
+        };
+        let struck = self.lightning_model.update(dt, level);
+        self.lightning = self.lightning_model.flash;
+        self.lightning_dir = self.lightning_model.dir;
+        self.thunder_seq = self.lightning_model.thunder_seq;
+        self.thunder_gain = self.lightning_model.thunder_gain;
+        struck
     }
 
     /// MONKEY (blizzard): the raw blizzard factor (no `weatherDensity` gain), for the physics that
@@ -331,10 +422,20 @@ fn weather_tick(
     }
     state.resolve(now);
     state.resolve_snow(time.delta_secs()); // MONKEY (blizzard)
+    let struck = state.resolve_storms(time.delta_secs()); // MONKEY (storms)
 
     // `WOW_WEATHER_DUMP=1` prints the live ramp at 1 Hz while a transition is in flight.
     if dump.is_none() {
         *dump = Some(std::env::var("WOW_WEATHER_DUMP").is_ok());
+    }
+    if *dump == Some(true) {
+        if let Some(sheet) = struck {
+            println!(
+                "[weather] t={now:7.2}s  lightning #{} ({})",
+                state.lightning_model.strikes,
+                if sheet { "sheet" } else { "strike" },
+            );
+        }
     }
     if *dump == Some(true)
         && now >= *next_dump
@@ -344,13 +445,19 @@ fn weather_tick(
     {
         *next_dump = now + 1.0;
         println!(
-            "[weather] t={now:7.2}s  A={:.3}  density={:.3}  B={:.3}  bcc={:.3}  blizzard={:.3}  wind={:.1}",
+            "[weather] t={now:7.2}s  A={:.3}  density={:.3}  B={:.3}  bcc={:.3}  blizzard={:.3}  wind={:.1}  sand={:.2}/{:.2} sandwind={:.1}  rainstorm={:.2} rainwind={:.1}  lens={:.2}",
             state.intensity_a,
             state.effect_density,
             state.sky_density,
             storm_blend(state.sky_density),
             state.snow_blizzard,
             state.snow_wind.length(),
+            state.sand_light,
+            state.sand_storm,
+            state.sand_wind.length(),
+            state.rain_storm,
+            state.rain_wind.length(),
+            state.lens_rain,
         );
     }
 }

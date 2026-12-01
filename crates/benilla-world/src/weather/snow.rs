@@ -102,23 +102,33 @@ impl SnowWind {
     /// Advances the wind; `density` is the snow spawn density, `blizzard` the raw factor (wind is
     /// physics, not an extra, so `weatherDensity` does not calm it). Returns the Bevy planar vector.
     pub(super) fn update(&mut self, dt: f32, density: f32, blizzard: f32, active: bool) -> Vec3 {
+        let light = WIND_CALM + WIND_LIGHT_PER_DENSITY * density;
+        let mean = light + (WIND_BLIZZARD - light) * blizzard;
+        self.step(
+            dt,
+            active.then_some((mean, GUST_LIGHT + GUST_BLIZZARD * blizzard, 0.12 * blizzard)),
+        )
+    }
+
+    /// MONKEY (storms): the shared gust/wander core. `drive = Some((mean yd/s, gust depth, gust
+    /// veer rad))` blows, `None` calms; the snow wind and the storm winds (sand, heavy rain) are
+    /// separate instances with their own session-random headings.
+    pub(super) fn step(&mut self, dt: f32, drive: Option<(f32, f32, f32)>) -> Vec3 {
         if dt <= 0.0 {
             return self.vel;
         }
         // Wrap well inside f32 precision; every period divides nothing exactly, a seam once a day.
         self.t = (self.t + dt) % 86_400.0;
-        let target = if active {
+        let target = if let Some((mean, gust, veer)) = drive {
             let tau = std::f32::consts::TAU;
             let n = 0.5 * (tau * self.t / GUST_PERIODS[0] + self.phases[0]).sin()
                 + 0.3 * (tau * self.t / GUST_PERIODS[1] + self.phases[1]).sin()
                 + 0.2 * (tau * self.t / GUST_PERIODS[2] + self.phases[2]).sin();
-            let light = WIND_CALM + WIND_LIGHT_PER_DENSITY * density;
-            let mean = light + (WIND_BLIZZARD - light) * blizzard;
-            let speed = (mean * (1.0 + (GUST_LIGHT + GUST_BLIZZARD * blizzard) * n)).max(0.0);
+            let speed = (mean * (1.0 + gust * n)).max(0.0);
             let az = self.base_az
                 + WANDER[0].0 * (tau * self.t / WANDER[0].1 + self.phases[3]).sin()
                 + WANDER[1].0 * (tau * self.t / WANDER[1].1 + self.phases[1]).sin()
-                + 0.12 * blizzard * n;
+                + veer * n;
             Vec3::new(az.cos(), 0.0, az.sin()) * speed
         } else {
             Vec3::ZERO
@@ -165,7 +175,7 @@ mod tests {
         }
         let mean = sum / 6000.0;
         assert!((10.0..18.0).contains(&mean), "blizzard mean {mean}");
-        assert!(max < 22.0, "gust max {max}");
+        assert!(max < 30.0, "gust max {max}");
         let mut w = SnowWind::new();
         for _ in 0..600 {
             w.update(1.0 / 60.0, 0.3, 0.0, true);

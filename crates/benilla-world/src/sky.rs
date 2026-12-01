@@ -74,6 +74,10 @@ pub struct SkyExt {
     pub(crate) mf_fog_c: Vec4,
     #[uniform(100)]
     pub(crate) mf_fog_d: Vec4,
+    /// MONKEY (ambient): the aurora, `x` its strength (0 = none, the shader skips it), `y` the
+    /// night's seed in 0..1, `zw` reserved ([`crate::ambient::AmbientState`]).
+    #[uniform(100)]
+    pub(crate) aurora: Vec4,
     /// MONKEY (polish): the shared sky clock ([`crate::sky_fx::SkyClockBuffer`]), outside the
     /// uniform so the clock never rewrites the material.
     #[storage(101, read_only, buffer)]
@@ -145,7 +149,9 @@ impl Plugin for SkyPlugin {
                     // MONKEY (fix-sky): after the cloud tile, so the glow reads this frame's cover.
                     update_sky_colors
                         .in_set(crate::lighting::LightingConsumeSet)
-                        .after(crate::clouds::CloudTick),
+                        .after(crate::clouds::CloudTick)
+                        // MONKEY (ambient): this frame's aurora strength.
+                        .after(crate::ambient::AmbientTick),
                     // The skybox and submersion gates must read their settled resolves.
                     apply_sky_visibility
                         .after(crate::skybox::SkyboxResolve)
@@ -240,6 +246,7 @@ fn setup_sky(
             mf_fog_b: Vec4::ZERO,
             mf_fog_c: Vec4::ZERO,
             mf_fog_d: Vec4::ZERO,
+            aurora: Vec4::ZERO, // MONKEY (ambient)
             clock: clock.0.clone(),
         },
     });
@@ -308,6 +315,8 @@ fn update_sky_colors(
     clouds: Res<crate::clouds::CloudCoverage>,
     // MONKEY (fog): the Modern fog rows for the shared horizon colour.
     monkey: Res<crate::lighting::MonkeyFrame>,
+    // MONKEY (ambient): the aurora's strength and seed.
+    ambient: Option<Res<crate::ambient::AmbientState>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<Sky>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
 ) {
@@ -343,11 +352,21 @@ fn update_sky_colors(
         Vec4::from_array(rows[2]),
         Vec4::from_array(rows[3]),
     ];
+    // MONKEY (ambient): quantized to 1/256 so the slow fade writes the material only per step.
+    let aurora = ambient.as_deref().map_or(Vec4::ZERO, |a| {
+        let k = benilla_assets::quantize(a.aurora.clamp(0.0, 1.0), 256.0);
+        if k > 0.0 {
+            Vec4::new(k, benilla_assets::quantize(a.aurora_seed, 4096.0), 0.0, 0.0)
+        } else {
+            Vec4::ZERO
+        }
+    });
     benilla_assets::write_gated(
         &mut materials,
         &handle.0,
         |m| {
-            m.extension.fx != fx
+            m.extension.aurora != aurora
+                || m.extension.fx != fx
                 || m.extension.sun != sun_v
                 || m.extension.glow != glow
                 || m.extension.mf_fog_b != mf_fog[0]
@@ -375,6 +394,7 @@ fn update_sky_colors(
             m.extension.mf_fog_b = mf_fog[0];
             m.extension.mf_fog_c = mf_fog[1];
             m.extension.mf_fog_d = mf_fog[2];
+            m.extension.aurora = aurora;
         },
     );
 }

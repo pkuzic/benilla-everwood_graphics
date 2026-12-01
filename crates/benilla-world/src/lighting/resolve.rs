@@ -260,6 +260,27 @@ pub(super) fn update_time_lighting(
     if snow_light > 0.0 || whiteout > 0.0 {
         snow_atmosphere(&mut atmo, snow_light, whiteout, celestial_dir.y);
     }
+    // MONKEY (storms): the dust wall, the heavy-rain darkening and the lightning flash, all 0 under
+    // `WOW_STORMS=0` and underwater. Indoors (the interior crossfade) the flash is a faint glow
+    // through the windows.
+    let (sand_light, sand_heavy, rain_storm, flash) = match &weather {
+        Some(w) if !submerged.any() => (
+            w.sand_light,
+            w.sand_storm,
+            w.rain_storm,
+            w.lightning * (1.0 - STORM_FLASH_INDOOR_CUT * wmo_ramp.t()),
+        ),
+        _ => (0.0, 0.0, 0.0, 0.0),
+    };
+    if sand_light > 0.0 || sand_heavy > 0.0 {
+        sand_atmosphere(&mut atmo, sand_light, sand_heavy, celestial_dir.y);
+    }
+    if rain_storm > 0.0 {
+        rain_storm_atmosphere(&mut atmo, rain_storm);
+    }
+    if flash > 0.0 {
+        lightning_atmosphere(&mut atmo, flash);
+    }
 
     // Elwynn commits 125/500 clear and −139/278 at full storm (`0x6cee30`): the negative start is
     // the near veil, and the short storm end whites out the middle distance.
@@ -271,6 +292,8 @@ pub(super) fn update_time_lighting(
     };
     // MONKEY (blizzard): the snow fog window, before the interior crossfade stages it.
     let (fog_start, fog_end) = snow_fog(fog_start, fog_end, snow_light, whiteout);
+    // MONKEY (storms): the sand fog window.
+    let (fog_start, fog_end) = sand_fog(fog_start, fog_end, sand_light, sand_heavy);
     // The interior crossfade is its own triple; the scene fog stays untouched. Submerged, the
     // underwater param owns the fog and the ramp is bypassed, as the reference snaps it for magma
     // and slime inside an MFOG interior (`0x6cef6f`); the reference's MFOG underwater block
@@ -461,6 +484,132 @@ fn snow_fog(start: f32, end: f32, light: f32, whiteout: f32) -> (f32, f32) {
     // Both ways: a far start comes in, a storm's negative veil start rises to it.
     let start = start + (WHITEOUT_FOG_START - start) * whiteout;
     (start.min(end - 1.0), end)
+}
+
+// ===== MONKEY (storms): sandstorm, heavy rain, lightning =====
+
+/// Light sand shortens the fog window by this share.
+const SAND_LIGHT_FOG: f32 = 0.25;
+/// The dust wall's fog end at heavy 0.5 and 1 (the curve is `lerp(MID, FULL, ...)` over the
+/// heavy band), yd: ~60 yd as the storm builds, ~40 at its worst.
+const SAND_FOG_END_MID: f32 = 60.0;
+const SAND_FOG_END_FULL: f32 = 40.0;
+/// The dust colour by day (gamma) and its night brightness floor; how far the fog goes to it.
+const SAND_FOG_COLOR: [f32; 3] = [0.62, 0.48, 0.32];
+const SAND_NIGHT: f32 = 0.15;
+const SAND_COLOR_W: f32 = 0.95;
+const SAND_LIGHT_COLOR_W: f32 = 0.3;
+/// The sun through dust: dimmed and warmed at heavy 1; ambient dimmed and warmed less.
+const SAND_DIM_SUN: f32 = 0.5;
+const SAND_DIM_AMBIENT: f32 = 0.2;
+const SAND_WARM: [f32; 3] = [1.0, 0.82, 0.6];
+/// How far the sky bands go to the dust at heavy 1.
+const SAND_SKY: f32 = 0.92;
+
+/// The heavy-rain storm light: ambient, sun and fog darkened by these shares at heavy 1.
+const RAIN_DARK_LIGHT: f32 = 0.2;
+const RAIN_DARK_FOG: f32 = 0.15;
+
+/// The lightning flash colour (gamma, cold white-blue) and how far each band goes to it at flash 1.
+const FLASH_COLOR: [f32; 3] = [0.82, 0.88, 1.0];
+const FLASH_AMBIENT: f32 = 0.75;
+const FLASH_DIFFUSE: f32 = 0.45;
+const FLASH_SKY: f32 = 0.8;
+const FLASH_FOG: f32 = 0.6;
+const FLASH_CLOUD: f32 = 0.7;
+/// Indoors the flash keeps `1 − this` of its weight (the interior crossfade's `t`).
+const STORM_FLASH_INDOOR_CUT: f32 = 0.85;
+
+/// The dust over a resolved atmosphere; `sun_y` darkens it at night.
+fn sand_atmosphere(atmo: &mut Atmosphere, light: f32, heavy: f32, sun_y: f32) {
+    let day = snow_smoothstep(-0.12, 0.2, sun_y);
+    let bright = SAND_NIGHT + (1.0 - SAND_NIGHT) * day;
+    let target = SAND_FOG_COLOR.map(|c| c * bright);
+    let k = SAND_LIGHT_COLOR_W * light * (1.0 - heavy) + SAND_COLOR_W * heavy;
+    atmo.fog_color = mix3(atmo.fog_color, target, k);
+    for band in &mut atmo.sky {
+        *band = mix3(*band, atmo.fog_color, SAND_SKY * heavy);
+    }
+    for band in &mut atmo.cloud_colors {
+        *band = mix3(*band, atmo.fog_color, SAND_SKY * heavy);
+    }
+    let warm = |c: [f32; 3], dim: f32| {
+        let w = mix3([1.0; 3], SAND_WARM, heavy);
+        [0, 1, 2].map(|i| c[i] * w[i] * (1.0 - dim * heavy))
+    };
+    atmo.ambient = warm(atmo.ambient, SAND_DIM_AMBIENT);
+    atmo.sun_diffuse = warm(atmo.sun_diffuse, SAND_DIM_SUN);
+    atmo.sun_color = warm(atmo.sun_color, SAND_DIM_SUN);
+}
+
+/// The sand fog window: light sand takes [`SAND_LIGHT_FOG`] off both ends; the heavy band pulls
+/// the end to 60 → 40 yd and the start to 0, never lengthening the zone's window.
+fn sand_fog(start: f32, end: f32, light: f32, heavy: f32) -> (f32, f32) {
+    if light <= 0.0 && heavy <= 0.0 {
+        return (start, end);
+    }
+    let shorten = 1.0 - SAND_LIGHT_FOG * light;
+    let (start, end) = (start * shorten, end * shorten);
+    let wall = SAND_FOG_END_MID + (SAND_FOG_END_FULL - SAND_FOG_END_MID) * heavy;
+    let end = end + (end.min(wall) - end) * snow_smoothstep(0.0, 0.5, heavy);
+    let start = start + (0.0 - start) * heavy;
+    (start.min(end - 1.0), end)
+}
+
+/// Heavy rain darkens the storm light a little further.
+fn rain_storm_atmosphere(atmo: &mut Atmosphere, heavy: f32) {
+    let l = 1.0 - RAIN_DARK_LIGHT * heavy;
+    atmo.ambient = atmo.ambient.map(|c| c * l);
+    atmo.sun_diffuse = atmo.sun_diffuse.map(|c| c * l);
+    atmo.sun_color = atmo.sun_color.map(|c| c * l);
+    atmo.fog_color = atmo.fog_color.map(|c| c * (1.0 - RAIN_DARK_FOG * heavy));
+}
+
+/// A lightning frame: ambient, sun, sky, clouds and fog thrown toward the cold flash colour.
+fn lightning_atmosphere(atmo: &mut Atmosphere, flash: f32) {
+    let f = flash.clamp(0.0, 1.0);
+    let lift = |c: [f32; 3], w: f32| {
+        let t = FLASH_COLOR.map(|v| v.max(0.0));
+        [0, 1, 2].map(|i| c[i].max(c[i] + (t[i] - c[i]) * w * f))
+    };
+    atmo.ambient = lift(atmo.ambient, FLASH_AMBIENT);
+    atmo.sun_diffuse = lift(atmo.sun_diffuse, FLASH_DIFFUSE);
+    atmo.fog_color = lift(atmo.fog_color, FLASH_FOG);
+    for band in &mut atmo.sky {
+        *band = lift(*band, FLASH_SKY);
+    }
+    for band in &mut atmo.cloud_colors {
+        *band = lift(*band, FLASH_CLOUD);
+    }
+}
+
+#[cfg(test)]
+mod storm_tests {
+    use super::*;
+
+    #[test]
+    fn sand_fog_window() {
+        assert_eq!(sand_fog(125.0, 500.0, 0.0, 0.0), (125.0, 500.0));
+        let (s, e) = sand_fog(125.0, 500.0, 1.0, 1.0);
+        assert!((e - SAND_FOG_END_FULL).abs() < 1e-3, "end {e}");
+        assert!(s.abs() < 1e-3, "start {s}");
+        // Never lengthens a short zone window.
+        let (_, e) = sand_fog(10.0, 30.0, 1.0, 1.0);
+        assert!(e <= 30.0);
+    }
+
+    #[test]
+    fn flash_only_brightens() {
+        let mut a = Atmosphere::DEFAULT;
+        a.ambient = [0.1, 0.1, 0.1];
+        let before = a.ambient;
+        lightning_atmosphere(&mut a, 1.0);
+        assert!(a.ambient[2] > before[2] + 0.5);
+        let mut b = Atmosphere::DEFAULT;
+        b.ambient = [0.95, 0.95, 0.95];
+        lightning_atmosphere(&mut b, 1.0);
+        assert!(b.ambient[0] >= 0.95, "never darkens a bright band");
+    }
 }
 
 #[cfg(test)]

@@ -1123,6 +1123,11 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
                 wow_light.shelter[wet_st.idx.w], in.world_position.y, wow_light.shelter_cfg);
         }
     }
+    // MONKEY (snow cover): fresh snow on up-facing ground (wet_hook.wgsl); zero cover = untouched.
+    if (wow_light.monkey.wet_a.w > 0.0) {
+        color = wet_hook::snow_albedo(color, wet_hook::snow_amount(n_shade, in.world_position.xyz,
+            wet_open, wow_light.monkey.wet_a.w));
+    }
     // MONKEY (wet): rain-darkened ground + puddles (wet_hook.wgsl); a dry frame returns `color`.
     // MONKEY (ground relief): `n_shade` is `n_lit` with the relief lane off.
     let wet = wet_hook::wet_puddles(wet_hook::wet_surface(color, n_shade, in.world_position.xyz,

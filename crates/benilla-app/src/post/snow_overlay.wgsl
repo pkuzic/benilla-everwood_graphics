@@ -10,6 +10,8 @@ struct Snow {
     // xy unit screen direction (uv, y down)
     dir: vec4<f32>,
     color: vec4<f32>,
+    // MONKEY (storms): x = mode (0 snow, 1 sand)
+    extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -53,9 +55,43 @@ fn streaks(p: vec2<f32>, lanes: f32, dash: f32, speed: f32, seed: f32) -> f32 {
     return line * dashes;
 }
 
+// MONKEY (storms): the sandstorm's dust layer: large veils stretched along the wind, scrolling
+// fast, a fine grain that flickers every frame step, and a brown edge vignette.
+fn dust(base: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let strength = snow.params.x;
+    let t = snow.params.y;
+    let aspect = snow.params.z;
+    let speed = snow.params.w;
+    let d = snow.dir.xy;
+    let perp = vec2(-d.y, d.x);
+    let p = (uv - 0.5) * vec2(aspect, 1.0);
+    // The wind frame, stretched 3:1 along the wind so the veils read as blown sheets.
+    let q = vec2(dot(p, d) / 3.0, dot(p, perp));
+    let scroll = vec2(t * speed * 1.4, 0.0);
+    let v1 = vnoise(q * 2.2 - scroll * 0.8 + vec2(0.0, t * 0.05));
+    let v2 = vnoise(q * 5.0 - scroll * 1.6 + vec2(17.0, -t * 0.08));
+    let v3 = vnoise(q * 11.0 - scroll * 2.6 + vec2(41.0, 3.0));
+    let veil = smoothstep(0.25, 0.95, v1 * 0.55 + v2 * 0.3 + v3 * 0.15);
+    // Grain: per-pixel hash re-rolled ~24 times a second, blown along the wind.
+    let step_t = floor(t * 24.0);
+    let gp = floor(uv * vec2(aspect, 1.0) * 540.0 - d * step_t * 3.0);
+    let grain = hash21(gp + vec2(step_t * 1.37, step_t * 0.71));
+    let speck = smoothstep(0.82, 1.0, grain);
+    // The edge vignette: browner and darker toward the corners.
+    let r = length(p) / length(vec2(aspect * 0.5, 0.5));
+    let rim = smoothstep(0.45, 1.1, r);
+    let k = clamp(0.12 + veil * 0.55 + speck * 0.25, 0.0, 1.0) * strength * 0.75;
+    var c = mix(base, snow.color.rgb, k);
+    c = c * (1.0 - rim * 0.45 * strength) + snow.color.rgb * rim * 0.18 * strength;
+    return c;
+}
+
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let base = textureSample(scene, scene_sampler, in.uv);
+    if (snow.extra.x > 0.5) {
+        return vec4(dust(base.rgb, in.uv), base.a);
+    }
     let strength = snow.params.x;
     let aspect = snow.params.z;
     let speed = snow.params.w;

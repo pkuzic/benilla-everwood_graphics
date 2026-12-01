@@ -3,6 +3,10 @@
 //! Strength is `WeatherState::snow_blizzard` (0 below grade ~0.65, under `weatherDensity 0` and
 //! under `WOW_BLIZZARD=0`); off with the camera in any WMO interior. One full-screen pass on the
 //! post chain ahead of bloom, no depth read; it is not even scheduled while the strength is 0.
+//!
+//! MONKEY (storms): the same pass draws the sandstorm's dust layer (mode 1): drifting dust veils
+//! stretched along the sand wind, a fine flickering grain and a brown edge vignette, strength
+//! `0.95·sand_storm + 0.18·sand_light` (0 under `WOW_STORMS=0`). Snow wins when both are live.
 
 use super::bloom::BloomLabel;
 use benilla_world::{
@@ -39,12 +43,19 @@ struct SnowOverlayView {
     dir: Vec4,
     /// The streak and frost colour (gamma space, the framebuffer is still gamma here).
     color: Vec4,
+    /// MONKEY (storms): x = mode (0 snow, 1 sand); yzw unused.
+    extra: Vec4,
 }
 
 /// Streaks and frost under this strength are not drawn at all.
 const MIN_STRENGTH: f32 = 0.01;
 /// The fall speed the streak direction assumes at full blizzard, yd/s (the flakes' ~10).
 const FALL: f32 = 10.0;
+/// MONKEY (storms): the dust layer's strength per heavy and per light sand.
+const SAND_HEAVY_W: f32 = 0.95;
+const SAND_LIGHT_W: f32 = 0.18;
+/// MONKEY (storms): the dust tint the layer leans to from the fog colour (gamma).
+const SAND_TINT: Vec3 = Vec3::new(0.70, 0.54, 0.36);
 
 impl Plugin for SnowOverlayPlugin {
     fn build(&self, app: &mut App) {
@@ -98,8 +109,17 @@ fn update_views(
         With<WorldCamera>,
     >,
 ) {
-    let strength = weather.as_ref().map_or(0.0, |w| w.snow_blizzard);
-    let wind = weather.as_ref().map_or(Vec3::ZERO, |w| w.snow_wind);
+    let snow = weather.as_ref().map_or(0.0, |w| w.snow_blizzard);
+    // MONKEY (storms): the sand layer when there is no blizzard.
+    let sand = weather
+        .as_ref()
+        .map_or(0.0, |w| SAND_HEAVY_W * w.sand_storm + SAND_LIGHT_W * w.sand_light);
+    let sand_mode = snow < MIN_STRENGTH && sand >= MIN_STRENGTH;
+    let (strength, wind) = if sand_mode {
+        (sand, weather.as_ref().map_or(Vec3::ZERO, |w| w.sand_wind))
+    } else {
+        (snow, weather.as_ref().map_or(Vec3::ZERO, |w| w.snow_wind))
+    };
     for (entity, camera, transform, old) in &cameras {
         let size = camera.logical_viewport_size().unwrap_or(Vec2::ONE);
         if strength < MIN_STRENGTH || !camera.is_active || interior.0.is_some() || size.y <= 0.0 {
@@ -108,8 +128,13 @@ fn update_views(
             }
             continue;
         }
-        // The snow's velocity across the view: the wind plus the fall, onto the camera plane.
-        let vel = wind * 0.9 - Vec3::Y * (FALL * strength).max(2.0);
+        // The snow's velocity across the view: the wind plus the fall, onto the camera plane. Sand
+        // has no fall: a little sink keeps a calm frame's direction defined.
+        let vel = if sand_mode {
+            wind - Vec3::Y * 0.5
+        } else {
+            wind * 0.9 - Vec3::Y * (FALL * strength).max(2.0)
+        };
         let right = transform.right().as_vec3();
         let up = transform.up().as_vec3();
         let screen = Vec2::new(vel.dot(right), -vel.dot(up));
@@ -118,7 +143,12 @@ fn update_views(
         let speed = 0.02 + screen.length() * 0.012;
         // A cold white at the fog's brightness, never brighter than the scene's own light.
         let fog = Vec3::from_array(lighting.fog_color);
-        let color = Vec3::splat(fog.max_element()).lerp(fog, 0.25).max(fog);
+        let color = if sand_mode {
+            // The dust at the fog's brightness, leaned to the tint.
+            fog.lerp(SAND_TINT * (fog.max_element() / SAND_TINT.x), 0.5)
+        } else {
+            Vec3::splat(fog.max_element()).lerp(fog, 0.25).max(fog)
+        };
         let next = SnowOverlayView {
             params: Vec4::new(
                 strength.min(1.0),
@@ -128,6 +158,7 @@ fn update_views(
             ),
             dir: dir.extend(0.0).extend(0.0),
             color: color.extend(1.0),
+            extra: Vec4::new(if sand_mode { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
         };
         if old != Some(&next) {
             commands.entity(entity).insert(next);
@@ -153,7 +184,7 @@ struct SnowUniform(Buffer);
 struct ViewSnowPipeline(CachedRenderPipelineId);
 
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct SnowLabel;
+pub(super) struct SnowLabel; // MONKEY (storms): the rain lens orders after it
 
 fn init_pipeline(
     mut commands: Commands,
@@ -238,6 +269,7 @@ fn prepare_uniforms(
             view.params.to_array(),
             view.dir.to_array(),
             view.color.to_array(),
+            view.extra.to_array(),
         ];
         match uniform {
             Some(uniform) => queue.write_buffer(&uniform.0, 0, bytemuck::cast_slice(&rows)),

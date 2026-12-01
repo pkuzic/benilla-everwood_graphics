@@ -941,6 +941,8 @@ pub(crate) use events::{
 
 /// The `$BTH` breath puffs in a snow zone.
 mod breath;
+/// MONKEY (breath): the modern steady breath puffs (cold areas, snow), wind-drifted.
+mod breath_puff;
 use breath::{classify_breath, fire_breath};
 
 mod impact;

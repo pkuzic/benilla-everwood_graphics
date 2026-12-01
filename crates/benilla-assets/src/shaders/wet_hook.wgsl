@@ -168,3 +168,35 @@ fn wet_sheen(boost: f32, n: vec3<f32>, to_view: vec3<f32>, to_light: vec3<f32>,
     return sun_rgb * ((0.9 * gloss + 1.2 * mirror) * spec * shadow)
         + sky_rgb * (gloss * min(0.25 * fres, 0.2) + mirror * (0.22 + 0.3 * fres));
 }
+
+// MONKEY (snow cover): fresh snow on UP-facing exterior surfaces. `cover` is the MonkeyFrame
+// `wet_a.w` lane (`benilla-world/src/snow_cover.rs`: rises while it snows, melts after); zero
+// returns 0 and the receivers skip the blend, so a snowless frame is bit-identical. `exposure` as
+// for `wet_surface` (0 on interior / unlit / window batches). Walls never take it: the facing
+// ramp starts at n.y = 0.55. A value noise breaks the edge and thins a light dusting into patches.
+const SNOW_RGB: vec3<f32> = vec3<f32>(0.85, 0.89, 0.96);
+
+fn snow_amount(n: vec3<f32>, world_pos: vec3<f32>, exposure: f32, cover: f32) -> f32 {
+    if (cover <= 0.0 || exposure <= 0.0) {
+        return 0.0;
+    }
+    let xz = world_pos.xz;
+    let field = 0.6 * wet_noise(xz * 0.23) + 0.4 * wet_noise(xz * 1.1 + 41.0);
+    // The noise nudges the slope threshold, so the snow line on a slope wanders.
+    let facing = smoothstep(0.55, 0.9, n.y + 0.1 * (field - 0.5));
+    // Thin cover is patchy: a patch shows once the cover outgrows its share of the field.
+    let patch = smoothstep(0.0, 0.25, cover * 1.6 - (1.0 - field) * 0.6);
+    return clamp(1.15 * cover * facing * patch * (0.8 + 0.4 * field) * clamp(exposure, 0.0, 1.0),
+        0.0, 1.0);
+}
+
+// The snowed albedo: a slightly blue white that keeps some of the texture's detail through its
+// luminance (bright texels stay brightest), blended in by `w`.
+fn snow_albedo(albedo: vec3<f32>, w: f32) -> vec3<f32> {
+    if (w <= 0.0) {
+        return albedo;
+    }
+    let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
+    let detail = mix(0.78, 1.04, clamp(sqrt(max(luma, 0.0)) * 1.3, 0.0, 1.0));
+    return mix(albedo, SNOW_RGB * detail, w);
+}

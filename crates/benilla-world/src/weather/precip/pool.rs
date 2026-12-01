@@ -256,6 +256,10 @@ const SNOW_FLUTTER_SPAN: f32 = 0.5;
 const SNOW_WIND_K_BASE: f32 = 0.8;
 const SNOW_WIND_K_SPAN: f32 = 0.4;
 
+/// MONKEY (storms): a rain drop's share of the storm wind, `base + span·r`.
+const STORM_PUSH_K_BASE: f32 = 0.8;
+const STORM_PUSH_K_SPAN: f32 = 0.4;
+
 /// MONKEY (blizzard): the windy snow kernel: the reference's fall law (boosted by the storm), a
 /// small flutter drift and a wind response; the spawn backs up along the *effective* velocity
 /// (`vel + k·wind`), so flakes are born upwind and arrive spread over the box around the eye.
@@ -297,6 +301,9 @@ pub(super) fn run_kind(
     cam_pos: Vec3,
     // MONKEY (blizzard): `Some` for snow with the modern look on.
     drive: Option<SnowDrive>,
+    // MONKEY (storms): the storm wind folded into the reference kernel's velocity (rain); zero is
+    // the reference exactly.
+    push: Vec3,
 ) {
     let density = weather.density_for(kind);
     let wind_now = drive.map_or(Vec3::ZERO, |d| d.wind);
@@ -344,7 +351,14 @@ pub(super) fn run_kind(
                     r[0], r[1], r[2], r[3], r[4], rand01(rng),
                 ]),
                 None => {
-                    let (s, v) = spawn_particle(kind, w, origin, wind.slab, r);
+                    let (mut s, mut v) = spawn_particle(kind, w, origin, wind.slab, r);
+                    // MONKEY (storms): each drop takes `k·push` (k from the drift draw, no new
+                    // draw) and is born that much further upwind, so arrivals stay centred.
+                    if push != Vec3::ZERO {
+                        let extra = push * (STORM_PUSH_K_BASE + STORM_PUSH_K_SPAN * r[3]);
+                        s -= extra * (spawn_box(kind).1 / -v.y);
+                        v += extra;
+                    }
                     (s, v, 0.0)
                 }
             };

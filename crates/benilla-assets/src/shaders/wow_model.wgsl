@@ -1883,7 +1883,22 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             faded_alpha = stage_alpha(stage1_preset, faded_alpha, tex1.a);
         }
     }
-    let base = alpha_discard(pbr_input.material, base_color);
+    let base_tex = alpha_discard(pbr_input.material, base_color);
+    // MONKEY (snow cover): fresh snow on the up-facing tops of exterior doodads and WMO batches
+    // drawn on this path, blended into the texel before any light (wet_hook.wgsl). Never an entity
+    // or the glue rig (`sun_scale.x` >= 0.85), an interior batch or prop, an unlit / emissive,
+    // Mod / Mod2x or translucent (Bevy alpha mode > mask) batch, or the glue booth; zero cover
+    // skips it, so a snowless frame is bit-identical.
+    var base = base_tex;
+    if (wow_light.monkey.wet_a.w > 0.0
+        && (m.model_flags.x > 0.5 || m.sun_scale.x < 0.85)
+        && m.model_flags.z <= 0.5 && m.model_flags.w <= 0.5 && !interior_fogged
+        && (u32(m.clutter_fade.z) & (4u | 128u | 256u)) == 0u
+        && (pbr_input.material.flags >> 29u) <= 1u) {
+        let snow_w = wet_hook::snow_amount(wow_normalize(in.world_normal), in.world_position.xyz,
+            1.0, wow_light.monkey.wet_a.w);
+        base = vec4<f32>(wet_hook::snow_albedo(base_tex.rgb, snow_w), base_tex.a);
+    }
 
     // --- Lighting --------------------------------------------------------------------------------
     // The stage-0 modulate: the texel times the lit colour `vertex_light` clamped per vertex.

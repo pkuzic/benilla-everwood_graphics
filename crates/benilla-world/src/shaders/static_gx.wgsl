@@ -2152,6 +2152,17 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
 #endif
     // A colour-less batch takes a constant 1.0, not interpolated white: interpolating a constant
     // attribute gives 1.0±ε, and base × 0.99999994 rounds about half the pixels one byte down.
+    // MONKEY (snow cover): fresh snow on the up-facing tops of EXTERIOR WMO surfaces and doodads,
+    // blended into the texel before any light (wet_hook.wgsl). Never an interior group, a doodad
+    // in an interior group (the record's interior-fog bit), an unlit or a WINDOW batch; zero
+    // cover skips it, so a snowless frame is bit-identical.
+    if (wow_light.monkey.wet_a.w > 0.0
+        && (in.word & (WORD_INTERIOR | WORD_UNLIT | WORD_WINDOW)) == 0u
+        && (recs[in.word & 0xffffu].w & 16384u) == 0u) {
+        let snow_w = wet_hook::snow_amount(wow_normalize(in.world_normal), in.world_position.xyz,
+            1.0, wow_light.monkey.wet_a.w);
+        base = vec4<f32>(wet_hook::snow_albedo(base.rgb, snow_w), base.a);
+    }
     let has_vc = (in.word & WORD_HAS_VC) != 0u;
     let vc = select(vec4<f32>(1.0), in.color, has_vc);
     let folded = select(base.rgb, base.rgb * vc.rgb, has_vc);
