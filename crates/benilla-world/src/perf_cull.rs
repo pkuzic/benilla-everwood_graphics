@@ -124,13 +124,33 @@ const FOG_WALL_MARGIN: f32 = 1.02;
 /// camera-in-WMO crossfade can lengthen the pair the exterior sees), `None` when no wall applies
 /// (the lane is off, the dev panel disabled fog).
 pub(crate) fn publish_fog_wall(end: Option<f32>, radial: bool) {
-    let wall = wall_of(end.filter(|_| zone_fog_on()));
+    let want = wall_of(end.filter(|_| zone_fog_on()));
+    let wall = hold_wall(f32::from_bits(FOG_WALL.load(Relaxed)), want);
     let bits = wall.to_bits();
     let radial_changed = FOG_WALL_RADIAL.swap(radial, Relaxed) != radial;
     if FOG_WALL.swap(bits, Relaxed) != bits || radial_changed {
         FOG_WALL_GEN.fetch_add(1, Relaxed);
     }
 }
+
+/// Hysteresis on the published wall: a fog end jittering across an 8 yd step (weather blend, the
+/// zone-fog ease, a camera bobbing at a sphere edge) would otherwise flip the wall every frame, and
+/// every flip re-walks every model part (the still-scene skip in `apply_model_visibility`). The
+/// held wall only ever stays FARTHER than the fog end (conservative: it draws more), up to
+/// [`FOG_WALL_HOLD`] yd; nearer than the fog end it rises at once.
+fn hold_wall(current: f32, want: f32) -> f32 {
+    if !current.is_finite() || !want.is_finite() {
+        return want;
+    }
+    if want <= current && want >= current - FOG_WALL_HOLD {
+        current
+    } else {
+        want
+    }
+}
+
+/// How far (yd) the held wall may stay past the fog end before it follows it in.
+const FOG_WALL_HOLD: f32 = 32.0;
 
 /// The quantised wall for a fog end (`INFINITY` = none).
 fn wall_of(end: Option<f32>) -> f32 {
@@ -219,6 +239,16 @@ mod tests {
         assert!(!past(wall, false, Vec3::ZERO, fwd, aside, 0.0), "planar: shallow is not past");
         assert!(past(wall, true, Vec3::ZERO, fwd, aside, 0.0), "radial: it is");
         assert!(!past(wall_of(None), true, Vec3::ZERO, fwd, aside, 0.0), "no wall");
+    }
+
+    #[test]
+    fn the_wall_holds_against_jitter_but_never_stays_nearer_than_the_fog() {
+        assert_eq!(hold_wall(520.0, 512.0), 520.0, "a step in: held");
+        assert_eq!(hold_wall(520.0, 488.0), 520.0, "still within the hold");
+        assert_eq!(hold_wall(520.0, 480.0), 480.0, "past the hold: follows in");
+        assert_eq!(hold_wall(520.0, 528.0), 528.0, "farther fog: rises at once");
+        assert_eq!(hold_wall(f32::INFINITY, 512.0), 512.0);
+        assert_eq!(hold_wall(512.0, f32::INFINITY), f32::INFINITY, "lane off / no fog");
     }
 
     #[test]

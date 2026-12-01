@@ -120,6 +120,18 @@ pub struct Horizon {
     h: Vec<f32>,
     serial: u64,
     farclip: f32,
+    /// The eye may be anywhere within this many yd of [`Self::eye`]: every bound is taken for the
+    /// worst eye in that ball, so one build serves a moving camera until it leaves it.
+    slack: f32,
+}
+
+/// The per-build eye slack (yd): a walking camera rebuilds only after moving this far (turning
+/// never rebuilds: the horizon covers all 360 degrees). Past 60 yd it costs a fraction of a degree.
+pub const EYE_SLACK: f32 = 4.0;
+
+/// Upper bound of `asin(x)` for `x` in `[0, 1]`.
+fn asin_up(x: f32) -> f32 {
+    x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2
 }
 
 fn bin_of(a: f32) -> i32 {
@@ -130,6 +142,12 @@ impl Horizon {
     /// Build from `set` for `eye`; `None` when the eye is under its own chunk's slab (a cave or a
     /// fly camera under the ground: the heightfield argument does not hold).
     pub fn build(set: &OccluderSet, eye: Vec3, farclip: f32) -> Option<Self> {
+        Self::build_with_slack(set, eye, farclip, 0.0)
+    }
+
+    /// [`Self::build`], valid for any eye within `slack` yd of `eye`.
+    pub fn build_with_slack(set: &OccluderSet, eye: Vec3, farclip: f32, slack: f32) -> Option<Self> {
+        let s = slack.max(0.0);
         let rings = ((farclip / RING_W).ceil() as usize + 1).clamp(2, MAX_RINGS);
         let mut h = vec![f32::NEG_INFINITY; rings * BINS];
         let chunk_r2 = CHUNK_RANGE * CHUNK_RANGE;
@@ -143,14 +161,17 @@ impl Horizon {
                 let inside = dx.abs() <= o.half && dz.abs() <= o.half;
                 return !(inside && eye.y < o.min_y - 0.5);
             }
-            let (near, far) = (d - rad, d + rad);
-            if near > farclip {
+            // Footprint distances from the worst eye in the slack ball.
+            let (near, far) = (d - rad - s, d + rad + s);
+            if near <= 0.5 || near > farclip {
                 return true;
             }
-            let num = o.min_y - eye.y;
+            // The highest eye gives the shallowest slab slope.
+            let num = o.min_y - (eye.y + s);
             let slope = if num > 0.0 { num / far } else { num / near };
-            // The inscribed circle's half-angle is asin(half / d) >= half / d.
-            let half_w = o.half / d - ATAN_EPS;
+            // The inscribed circle's half-angle from the farthest eye is asin(half/(d+s)) >=
+            // half/(d+s); a shifted eye also turns the slab's azimuth by up to asin(s/(d-s)).
+            let half_w = o.half / (d + s) - asin_up(s / (d - s)) - ATAN_EPS;
             if half_w <= 0.0 {
                 return true;
             }
@@ -197,6 +218,7 @@ impl Horizon {
             h,
             serial: set.serial,
             farclip,
+            slack: s,
         })
     }
 
@@ -207,25 +229,28 @@ impl Horizon {
 
     /// [`Self::hides`], testing only spheres at least `min_dist` yd away horizontally.
     pub fn hides_beyond(&self, center: Vec3, radius: f32, min_dist: f32) -> bool {
+        let s = self.slack;
         let (dx, dz) = (center.x - self.eye.x, center.z - self.eye.z);
         let dh = (dx * dx + dz * dz).sqrt();
         if dh < min_dist.max(MIN_TEST_DIST) {
             return false;
         }
-        let x = radius / dh;
+        // Distances and angles from the worst eye in the slack ball.
+        let x = radius / (dh - s);
         if x > 0.5 {
             return false;
         }
-        // asin(x) <= 1.05 x for x <= 0.5.
-        let half = x * 1.05 + ATAN_EPS;
-        let near = dh - radius;
+        // asin(x) <= 1.05 x for x <= 0.5, plus the azimuth an eye shift turns the centre by.
+        let half = x * 1.05 + asin_up(s / (dh - s)) + ATAN_EPS;
+        let near = dh - radius - s;
         let k = (near / RING_W).floor() as i64 - 1;
         if k < 0 {
             return false;
         }
         let k = (k as usize).min(self.rings - 1);
-        let top = center.y + radius - self.eye.y;
-        let slope = if top > 0.0 { top / near } else { top / (dh + radius) };
+        // The lowest eye sees the occludee's top steepest.
+        let top = center.y + radius - (self.eye.y - s);
+        let slope = if top > 0.0 { top / near } else { top / (dh + radius + s) };
         let az = fast_atan2(dz, dx);
         let row = &self.h[k * BINS..(k + 1) * BINS];
         for b in bin_of(az - half)..=bin_of(az + half) {
@@ -255,11 +280,51 @@ pub(crate) fn update_horizon(eye: Vec3, farclip: f32, allowed: bool) {
         return;
     };
     if let Some(h) = g.as_ref() {
-        if h.serial == set.serial && h.farclip == farclip && h.eye.distance_squared(eye) < 1e-6 {
+        // MONKEY (perf P1 follow-up): reuse while the eye stays inside the build's slack ball.
+        if h.serial == set.serial
+            && h.farclip == farclip
+            && h.eye.distance_squared(eye) <= h.slack * h.slack
+        {
             return;
         }
     }
-    *g = Horizon::build(&set, eye, farclip).map(Arc::new);
+    let t0 = std::time::Instant::now();
+    *g = Horizon::build_with_slack(&set, eye, farclip, EYE_SLACK).map(Arc::new);
+    stats::record_build(t0.elapsed());
+}
+
+/// MONKEY (perf P1 follow-up): `WOW_PERF_P1_TRACE=1` counters (horizon builds and their time, the
+/// entity visibility walks), printed by `apply_model_visibility` every [`stats::EVERY`] frames.
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub const EVERY: u32 = 256;
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    static BUILD_NS: AtomicU64 = AtomicU64::new(0);
+    static WALKS: AtomicU64 = AtomicU64::new(0);
+    static WALK_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("WOW_PERF_P1_TRACE").is_some())
+    }
+    pub(crate) fn record_build(d: std::time::Duration) {
+        BUILDS.fetch_add(1, Relaxed);
+        BUILD_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    pub(crate) fn record_walk(d: std::time::Duration) {
+        WALKS.fetch_add(1, Relaxed);
+        WALK_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+    }
+    /// `(builds, build ms, walks, walk ms)` since the last take.
+    pub(crate) fn take() -> (u64, f64, u64, f64) {
+        (
+            BUILDS.swap(0, Relaxed),
+            BUILD_NS.swap(0, Relaxed) as f64 / 1e6,
+            WALKS.swap(0, Relaxed),
+            WALK_NS.swap(0, Relaxed) as f64 / 1e6,
+        )
+    }
 }
 
 /// This frame's horizon if it was built from `eye` (the reader's own camera); a reader whose
@@ -267,8 +332,9 @@ pub(crate) fn update_horizon(eye: Vec3, farclip: f32, allowed: bool) {
 /// nothing by it.
 pub fn horizon_for(eye: Vec3) -> Option<Arc<Horizon>> {
     let g = HORIZON.read().unwrap_or_else(|e| e.into_inner());
+    // Any eye inside the build's slack ball is covered by its bounds.
     g.as_ref()
-        .filter(|h| h.eye.distance_squared(eye) < 0.05 * 0.05)
+        .filter(|h| h.eye.distance_squared(eye) <= h.slack * h.slack + 0.05 * 0.05)
         .cloned()
 }
 
@@ -418,6 +484,53 @@ mod tests {
         });
         assert!(Horizon::build(&set, Vec3::ZERO, 777.0).is_none());
         assert!(Horizon::build(&set, Vec3::new(0.0, 12.0, 0.0), 777.0).is_some());
+    }
+
+    /// A slack build is valid for every eye in its ball: anything it hides stays hidden for an
+    /// exact build from sampled eyes in that ball, and the clear case still hides.
+    #[test]
+    fn a_slack_build_never_hides_what_an_exact_build_from_a_nearby_eye_shows() {
+        let set = ridge(50.0);
+        let slack = Horizon::build_with_slack(&set, Vec3::ZERO, 1497.0, EYE_SLACK).unwrap();
+        assert!(slack.hides(Vec3::new(0.0, 10.0, -600.0), 5.0), "the clear case still hides");
+        let eyes = [
+            Vec3::new(EYE_SLACK, 0.0, 0.0),
+            Vec3::new(-EYE_SLACK, 0.0, 0.0),
+            Vec3::new(0.0, EYE_SLACK, 0.0),
+            Vec3::new(0.0, -EYE_SLACK, 0.0),
+            Vec3::new(0.0, 0.0, EYE_SLACK),
+            Vec3::new(0.0, 0.0, -EYE_SLACK),
+            Vec3::new(2.3, 2.3, -2.3),
+        ];
+        let exact: Vec<Horizon> = eyes
+            .iter()
+            .map(|&e| Horizon::build(&set, e, 1497.0).unwrap())
+            .collect();
+        let mut hidden = 0;
+        for x in (-300..=300).step_by(25) {
+            for y in [-40.0_f32, 0.0, 20.0, 40.0, 60.0, 120.0] {
+                for z in [-250.0_f32, -300.0, -450.0, -700.0, -1100.0] {
+                    let c = Vec3::new(x as f32, y, z);
+                    if !slack.hides(c, 4.0) {
+                        continue;
+                    }
+                    hidden += 1;
+                    for (e, h) in eyes.iter().zip(&exact) {
+                        assert!(h.hides(c, 4.0), "slack hid {c:?} but the eye at {e:?} sees it");
+                    }
+                }
+            }
+        }
+        assert!(hidden > 10, "the slack build still hides a fair share ({hidden})");
+    }
+
+    #[test]
+    fn the_cache_serves_a_moving_eye_inside_its_slack_only() {
+        let set = ridge(50.0);
+        let h = Horizon::build_with_slack(&set, Vec3::ZERO, 1497.0, EYE_SLACK).unwrap();
+        let ok = |e: Vec3| h.eye.distance_squared(e) <= h.slack * h.slack + 0.05 * 0.05;
+        assert!(ok(Vec3::new(3.9, 0.0, 0.0)));
+        assert!(!ok(Vec3::new(4.2, 0.0, 0.0)));
     }
 
     #[test]

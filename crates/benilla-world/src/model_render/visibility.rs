@@ -77,6 +77,7 @@ pub(super) fn apply_model_visibility(
     >,
     // MONKEY (perf P1): the size-cull law's generation; a law change re-walks every part.
     mut law_gen: Local<u32>,
+    mut trace_frame: Local<u32>,
 ) {
     let m = &debug.models;
     // MONKEY (perf P1): this system holds the far clip, so it publishes the size-cull law for
@@ -119,6 +120,8 @@ pub(super) fn apply_model_visibility(
         crate::perf_horizon::horizon_for(eye)
     });
     let horizon = horizon.as_deref();
+    // MONKEY (perf P1 follow-up): `WOW_PERF_P1_TRACE` times the walk below.
+    let walk_t0 = (!scene_still && crate::perf_horizon::stats::enabled()).then(std::time::Instant::now);
     // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
     let unmarked: bevy::platform::collections::HashSet<Entity> = unmarked.read().collect();
     let unmarked = &unmarked;
@@ -316,6 +319,25 @@ pub(super) fn apply_model_visibility(
             }
         },
     );
+
+    // MONKEY (perf P1 follow-up): the walk's time, and the lane's trace line every 256 frames.
+    if let Some(t0) = walk_t0 {
+        crate::perf_horizon::stats::record_walk(t0.elapsed());
+    }
+    if crate::perf_horizon::stats::enabled() {
+        *trace_frame += 1;
+        if *trace_frame >= crate::perf_horizon::stats::EVERY {
+            *trace_frame = 0;
+            let (builds, build_ms, walks, walk_ms) = crate::perf_horizon::stats::take();
+            println!(
+                "P1_TRACE frames={} horizon_builds={builds} horizon_ms={build_ms:.2}                  vis_walks={walks} vis_walk_ms={walk_ms:.1} size_gen={} fog_gen={} occ_serial={}",
+                crate::perf_horizon::stats::EVERY,
+                crate::model_fade::size_cull_generation(),
+                crate::perf_cull::fog_wall_generation(),
+                crate::perf_horizon::occluder_serial() & !(1 << 63),
+            );
+        }
+    }
 
     // A building's MLIQ surfaces, on this frame's PVS: the flood's visit callback links a visited
     // group into the liquid list `0xc7cafc` (`0x685f66`), and the liquid pass unlinks each one it
