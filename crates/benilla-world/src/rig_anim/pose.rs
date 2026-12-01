@@ -40,6 +40,11 @@ pub struct RigPose {
 }
 
 impl RigPose {
+    /// MONKEY (perf 1115): a bone faces the camera, so the world pass must run every frame.
+    pub fn has_billboard(&self) -> bool {
+        self.has_billboard
+    }
+
     /// The rig at bind pose, composed; anchors come from [`Self::anchor_for`].
     pub fn new(joints_root: Entity, skeleton: &ModelSkeleton) -> Self {
         let locals: Vec<Transform> = skeleton
@@ -178,7 +183,11 @@ struct Active {
 
 /// Pose every live rig where `animate_targets` runs, after `advance_animations`.
 fn evaluate_rig_poses(
-    mut rigs: Query<(&AnimationPlayer, &ModelAnimations, &mut RigPose), Without<AnimParked>>,
+    // MONKEY (perf 1115): a held rig keeps last frame's pose.
+    mut rigs: Query<
+        (&AnimationPlayer, &ModelAnimations, &mut RigPose),
+        (Without<AnimParked>, Without<super::AnimHold>),
+    >,
 ) {
     // Parallel: a rig reads shared clips and writes only its own pose.
     rigs.par_iter_mut().for_each(|(player, anims, mut rig)| {

@@ -24,7 +24,7 @@ use crate::target::SelectionRadius;
 use benilla_world::view::WorldCamera;
 use benilla_world::wmo_portal::{room_pvs_visible, UnitWmoRoom, WmoPortalInstance};
 
-use benilla_world::rig_anim::{AnimParked, RigPose};
+use benilla_world::rig_anim::{AnimHold, AnimParked, RigFrame, RigPose};
 
 use crate::portrait::StageRig;
 
@@ -135,9 +135,112 @@ pub(super) fn gate_rig_animation(
     out_since.retain(|e, _| rigs.contains(*e));
 }
 
+/// MONKEY (perf 1115): a rig inside this many yards of the camera animates every frame.
+const STRIDE_NEAR: f32 = 40.0;
+/// Beyond this a rig updates at [`STRIDE_FAR_HZ`], between the two at [`STRIDE_MID_HZ`].
+const STRIDE_FAR: f32 = 80.0;
+const STRIDE_MID_HZ: f32 = 30.0;
+const STRIDE_FAR_HZ: f32 = 15.0;
+
+/// MONKEY (perf 1115): the frames a rig of this `distance` evaluates its pose on, as a stride in
+/// frames at the smoothed frame time `dt`: 1 (every frame) inside [`STRIDE_NEAR`], else
+/// `round(1 / (dt * hz))`, at least 1 (at 30 fps or less nothing is skipped), at most 8.
+fn stride_for(distance: f32, dt: f32) -> u32 {
+    let hz = if distance <= STRIDE_NEAR {
+        return 1;
+    } else if distance <= STRIDE_FAR {
+        STRIDE_MID_HZ
+    } else {
+        STRIDE_FAR_HZ
+    };
+    if !(dt > 0.0) {
+        return 1;
+    }
+    ((1.0 / (dt * hz)).round() as u32).clamp(1, 8)
+}
+
+/// MONKEY (perf 1115, `WOW_PERF_ANIM_LOD`): distance-based animation rate. A rig beyond
+/// [`STRIDE_NEAR`] yards sits out ([`AnimHold`]: no pose evaluation, no model compose, no palette
+/// write) on all but every `stride`-th frame, its phase staggered by entity so the cost spreads
+/// evenly. The pose simply holds in between (the sequence clocks keep running, so each update
+/// samples the absolute time and no motion is lost); at those distances a 30/15 Hz update steps
+/// a sub-pixel amount. The body we drive, its mount, the target, a rider's seat chain and any
+/// billboarding rig always run every frame.
+#[allow(clippy::type_complexity)]
+pub(super) fn stride_rig_animation(
+    time: Res<Time>,
+    selection: Res<crate::target::Selection>,
+    cam: Query<&GlobalTransform, With<WorldCamera>>,
+    rigs: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &RigPose,
+            Has<AnimHold>,
+            Has<AnimParked>,
+            Has<Embodied>,
+            Option<&MountBody>,
+        ),
+        (
+            Without<benilla_world::doodad_anim::DoodadAnimHost>,
+            Without<StageRig>,
+        ),
+    >,
+    self_hosts: Query<Has<Embodied>>,
+    seats: Query<(), With<RigFrame>>,
+    mut frame: Local<u32>,
+    mut smooth_dt: Local<f32>,
+    mut on: Local<Option<bool>>,
+    mut commands: Commands,
+) {
+    let on = *on.get_or_insert_with(|| benilla_world::perf_switch::enabled("WOW_PERF_ANIM_LOD"));
+    if !on {
+        return;
+    }
+    let dt = time.delta_secs();
+    *smooth_dt = if *smooth_dt > 0.0 {
+        *smooth_dt * 0.9 + dt * 0.1
+    } else {
+        dt
+    };
+    *frame = frame.wrapping_add(1);
+    let Ok(cam) = cam.single() else {
+        return;
+    };
+    let cam = cam.translation();
+    for (entity, tf, pose, held, parked, is_self, mount) in &rigs {
+        let exempt = is_self
+            || parked
+            || pose.has_billboard()
+            || selection.target == Some(entity)
+            || seats.contains(pose.joints_root)
+            || mount.is_some_and(|m| {
+                selection.target == Some(m.host) || self_hosts.get(m.host).unwrap_or(false)
+            });
+        let stride = if exempt {
+            1
+        } else {
+            stride_for(cam.distance(tf.translation()), *smooth_dt)
+        };
+        let sits_out = stride > 1 && (*frame).wrapping_add(entity.to_bits() as u32) % stride != 0;
+        if sits_out && !held {
+            commands.entity(entity).insert(AnimHold);
+        } else if !sits_out && held {
+            commands.entity(entity).remove::<AnimHold>();
+        }
+    }
+}
+
 /// Register [`gate_rig_animation`] before the frame's pose evaluation.
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(PostUpdate, gate_rig_animation.before(AnimationSystems));
+    // MONKEY (perf 1115): the distance stride, after the park gate, before the pose evaluation.
+    app.add_systems(
+        PostUpdate,
+        stride_rig_animation
+            .after(gate_rig_animation)
+            .before(AnimationSystems),
+    );
 }
 
 #[cfg(test)]
@@ -154,6 +257,18 @@ mod tests {
 
     use super::super::{events::fire_anim_events, AnimDriver, AnimSoundEvent};
     use super::*;
+
+    /// MONKEY (perf 1115): the stride bands: every frame near, 30 Hz mid, 15 Hz far, never below
+    /// one frame (a slow frame rate skips nothing).
+    #[test]
+    fn stride_bands_follow_distance_and_frame_rate() {
+        assert_eq!(stride_for(10.0, 1.0 / 60.0), 1);
+        assert_eq!(stride_for(40.0, 1.0 / 60.0), 1);
+        assert_eq!(stride_for(60.0, 1.0 / 60.0), 2);
+        assert_eq!(stride_for(120.0, 1.0 / 60.0), 4);
+        assert_eq!(stride_for(60.0, 1.0 / 25.0), 1);
+        assert_eq!(stride_for(120.0, 0.0), 1);
+    }
 
     /// The test clip's loop length in seconds, short so real frames wrap it several times.
     const DUR: f32 = 0.4;

@@ -12,7 +12,7 @@ use crate::billboard::{billboard_basis, parent_arm_matrix, BillboardJointRig};
 use crate::rig_palette::{RigPalettes, RigSkin};
 use crate::view::WorldCamera;
 
-use super::{AnimParked, RigFrame, RigPose};
+use super::{AnimHold, AnimParked, RigFrame, RigPose};
 
 /// The pose post-pass window: the locals writers after the evaluator, before the model compose.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,7 +26,8 @@ pub struct RigModelPass;
 /// Fold each pose-dirty rig into model space and re-seat its anchors, leaving `pose_dirty` for
 /// the world pass. A parked rig is skipped; its wake unparks it before this runs.
 fn compose_rig_models(
-    mut rigs: Query<&mut RigPose, Without<AnimParked>>,
+    // MONKEY (perf 1115): a held rig is not re-folded this frame.
+    mut rigs: Query<&mut RigPose, (Without<AnimParked>, Without<AnimHold>)>,
     mut anchors: Query<&mut Transform>,
 ) {
     for rig in &mut rigs {
@@ -133,6 +134,8 @@ pub fn finalize_rig_worlds(
         Option<&RigSkin>,
         Has<AnimParked>,
         Has<crate::rig_rider::RigRider>,
+        // MONKEY (perf 1115): held this frame, skipped like a parked rig.
+        Has<AnimHold>,
     )>,
     // The `Changed` filter conflicts with the mutable query; the refresh set is collected first.
     mut worlds_params: ParamSet<(
@@ -154,8 +157,9 @@ pub fn finalize_rig_worlds(
     let refresh: Vec<Entity> = {
         let roots_changed = worlds_params.p0();
         rigs.iter()
-            .filter(|(_, rig, _, parked, _)| {
+            .filter(|(_, rig, _, parked, _, held)| {
                 !parked
+                    && !held
                     && (rig.pose_dirty
                         || roots_changed.contains(rig.joints_root)
                         || rig.has_billboard)
@@ -236,7 +240,7 @@ pub fn finalize_rig_worlds(
             }
         };
     for &holder in &refresh {
-        let Ok((_, rig, skin, _, rider)) = rigs.get_mut(holder) else {
+        let Ok((_, rig, skin, _, rider, _)) = rigs.get_mut(holder) else {
             continue;
         };
         let rig = rig.into_inner();
@@ -247,7 +251,7 @@ pub fn finalize_rig_worlds(
     }
     // Re-finalize each rig whose seat a patch walk moved; one level deep by construction.
     if !cascade.is_empty() {
-        for (holder, rig, skin, _, rider) in &mut rigs {
+        for (holder, rig, skin, _, rider, _) in &mut rigs {
             if !cascade.contains(&holder) {
                 continue;
             }

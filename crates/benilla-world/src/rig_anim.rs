@@ -29,6 +29,14 @@ pub struct SceneClock(pub f64);
 #[derive(Component)]
 pub struct AnimParked;
 
+/// MONKEY (perf 1115): holds this rig's pose for the frame: the evaluator, the model compose and
+/// the world pass skip it, so its bones and palette keep last frame's values while its clocks,
+/// events and driver run on. The game's distance gate (`creature_anim::lod::stride_rig_animation`)
+/// adds it on the frames a far rig sits out and removes it on the frame it updates; unlike
+/// [`AnimParked`] the procedural lanes keep running (they read it as live).
+#[derive(Component)]
+pub struct AnimHold;
+
 /// Registers the rig machinery; `WorldPlugins` adds it, so a program with no game still poses its
 /// rigs.
 pub fn plugin(app: &mut App) {
