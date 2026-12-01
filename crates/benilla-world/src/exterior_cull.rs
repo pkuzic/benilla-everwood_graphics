@@ -302,6 +302,13 @@ fn apply_exterior_cull(
     };
     let (mut tested, mut hidden, mut unbounded) = (0usize, 0usize, 0usize);
     let (mut liquid, mut liquid_hidden) = (0usize, 0usize);
+    // MONKEY (perf P1): terrain cells, the far band and liquid wholly behind the terrain horizon
+    // (built this frame from the same eye by `apply_model_visibility`). Kept out of the window
+    // counters, which audit the gate alone.
+    let horizon = cam
+        .iter()
+        .next()
+        .and_then(|(t, _)| crate::perf_horizon::horizon_for(t.translation()));
     for (gt, aabb, mut vis, is_liquid) in &mut scene {
         tested += 1;
         unbounded += usize::from(aabb.is_none());
@@ -309,6 +316,23 @@ fn apply_exterior_cull(
         hidden += usize::from(!admitted);
         liquid += usize::from(is_liquid);
         liquid_hidden += usize::from(is_liquid && !admitted);
+        let behind_terrain = admitted
+            && match (horizon.as_deref(), aabb) {
+                (Some(h), Some(a)) => {
+                    let center = gt.transform_point(Vec3::from(a.center));
+                    let radius = Vec3::from(a.half_extents).length()
+                        * gt.affine().matrix3.x_axis.length().max(
+                            gt.affine()
+                                .matrix3
+                                .y_axis
+                                .length()
+                                .max(gt.affine().matrix3.z_axis.length()),
+                        );
+                    h.hides_beyond(center, radius, crate::perf_horizon::TERRAIN_TEST_DIST)
+                }
+                _ => false,
+            };
+        let admitted = admitted && !behind_terrain;
         set(
             &mut vis,
             if admitted {

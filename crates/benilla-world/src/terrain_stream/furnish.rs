@@ -33,7 +33,13 @@ pub(super) fn furnish_tile_cells(
     mut meshes: ResMut<Assets<Mesh>>,
     mut activity: ResMut<crate::terrain_stream::StreamActivity>,
     focus: Res<crate::terrain_stream::ViewFocus>,
+    // MONKEY (perf P1): the furnished tile set the published horizon occluders were built from.
+    mut occ_sig: Local<u64>,
 ) {
+    // MONKEY (perf P1): rebuild the terrain horizon occluders whenever the set of furnished tiles
+    // changes (a landing, a release, a map swap: every path changes the signature). Cheap: ~50
+    // tiles hashed a frame; the rebuild walks their chunks once.
+    sync_horizon_occluders(&state, &tiles, &mut occ_sig);
     let t0 = Instant::now();
     let live = focus.paced;
     // The cap was measured in chunks; a cell is sixteen of them.
@@ -120,6 +126,35 @@ pub(super) fn furnish_tile_cells(
     }
     activity.cells_spawned += built as u32;
     activity.furnish_ms += t0.elapsed().as_secs_f32() * 1000.0;
+}
+
+/// MONKEY (perf P1): publish `perf_horizon` occluders for the furnished tiles on a signature change.
+fn sync_horizon_occluders(state: &TerrainStreamer, tiles: &Assets<AdtTile>, sig: &mut u64) {
+    use std::hash::{Hash, Hasher};
+    let mut keys: Vec<((i32, i32), AssetId<AdtTile>)> = state
+        .tiles
+        .iter()
+        .filter(|(_, t)| t.furnished && t.entity.is_some())
+        .map(|(&k, t)| (k, t.handle.id()))
+        .collect();
+    keys.sort_unstable_by_key(|(k, _)| *k);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    keys.hash(&mut h);
+    let now = h.finish() | 1;
+    if now == *sig {
+        return;
+    }
+    *sig = now;
+    // No terrain carve in this build: every furnished chunk may occlude.
+    let carved = |_: &benilla_formats::ChunkMesh| false;
+    let mut set = crate::perf_horizon::OccluderSet::default();
+    for (key, _) in &keys {
+        let Some(adt) = state.tiles.get(key).and_then(|t| tiles.get(&t.handle)) else {
+            continue;
+        };
+        crate::perf_horizon::tile_occluders(&adt.chunks, &carved, &mut set);
+    }
+    crate::perf_horizon::publish_occluders(set);
 }
 
 /// `WOW_NO_TILE_CELLS=1` furnishes no cell entities (a dev measurement switch).

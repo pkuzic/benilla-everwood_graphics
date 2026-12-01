@@ -130,6 +130,7 @@ pub mod layout_keys;
 pub mod lighting;
 pub mod perf_switch; // MONKEY (perf 1115): WOW_PERF_* kill switches
 pub mod perf_cull; // MONKEY (perf P1): size cull, zone fog, terrain horizon occlusion settings
+pub mod perf_horizon; // MONKEY (perf P1): conservative CPU terrain horizon occlusion
 pub mod liquid;
 pub mod log_ring;
 

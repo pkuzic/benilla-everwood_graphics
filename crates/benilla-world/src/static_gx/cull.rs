@@ -197,6 +197,15 @@ pub(super) fn cull_cells(
     let cam_pos = cam_t.translation();
     let cam_fwd = Vec3::from(cam_t.forward());
     let gate = crate::exterior_cull::ExteriorGate::build(&windows, Some((cam_t, proj)));
+    // MONKEY (perf P1): the terrain horizon `apply_model_visibility` built from this same eye
+    // (none if the eye moved between the schedules, or the lane is off).
+    let horizon = crate::perf_horizon::horizon_for(cam_pos);
+    let occluded = std::cell::Cell::new(0usize);
+    let behind_terrain = |center: Vec3, radius: f32| {
+        let hid = horizon.as_deref().is_some_and(|h| h.hides(center, radius));
+        occluded.set(occluded.get() + usize::from(hid));
+        hid
+    };
     let m = &debug.models;
     let doodads_on =
         m.kind_visible[crate::model_render::kind_index(crate::model_render::ModelKind::Doodad)];
@@ -357,6 +366,9 @@ pub(super) fn cull_cells(
             if !frustum.intersects_sphere(&sphere, false) {
                 continue;
             }
+            if behind_terrain(center, radius) {
+                continue;
+            }
             // ADT doodads are exterior scene: from inside a WMO they draw only through a window.
             if !gate.admits(
                 &GlobalTransform::from_translation(draw.origin),
@@ -414,6 +426,9 @@ pub(super) fn cull_cells(
                     radius,
                 };
                 if !frustum.intersects_sphere(&sphere, false) {
+                    continue;
+                }
+                if Some(entity) != own && behind_terrain(center, radius) {
                     continue;
                 }
                 if !rooms.is_empty()
@@ -478,6 +493,10 @@ pub(super) fn cull_cells(
                 if !frustum.intersects_sphere(&sphere, false) {
                     continue;
                 }
+                // MONKEY (perf P1): behind the terrain horizon; the camera's own building exempt.
+                if Some(entity) != own && behind_terrain(center, radius) {
+                    continue;
+                }
                 // Another building is exterior scene; the camera's own is exempt.
                 if Some(entity) != own
                     && !gate.admits(&GlobalTransform::from_translation(draw.origin), Some(aabb))
@@ -497,6 +516,7 @@ pub(super) fn cull_cells(
             .visible_wmos
             .extend(admitted.into_iter().map(|(_, v)| v));
     }
+    let occluded = occluded.get();
     // `WOW_GX_CENSUS=1`: a selected item is one would-be entity-path submesh, so the counts read
     // against the entity path's `VIS_CENSUS`; at or above it is coarser grain, far above a leak.
     static CENSUS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -562,7 +582,7 @@ pub(super) fn cull_cells(
             "GX_CENSUS cells={}/{} cell_items={cell_items} cell_killed={cell_killed} wmo_regions={}/{} \
              wmo_groups={wmo_groups} wmo_items={wmo_items} \
              prop_regions={prop_regions}/{} prop_items={prop_items} \
-             faders={fs}s/{fx}x/{fg}g fade_events={}x/{}s/{}g",
+             faders={fs}s/{fx}x/{fg}g fade_events={}x/{}s/{}g horizon_hidden={occluded}",
             world.visible.len() - prop_regions,
             world.cells.len(),
             world.visible_wmos.len(),

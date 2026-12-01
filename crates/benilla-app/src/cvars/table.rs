@@ -810,6 +810,14 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "1",
         "benilla's own: per-zone fog tuning and skipping doodads hidden in the fog, 0 Off / 1 On",
     ),
+    // MONKEY (perf P1): conservative terrain horizon occlusion: doodads, WMO groups, terrain cells
+    // and liquid wholly behind nearer hills are not drawn (shadows unaffected). Default 1;
+    // `WOW_PERF_OCCLUSION` wins.
+    ours(
+        "monkeyOcclusion",
+        "1",
+        "benilla's own: skip drawing what is hidden behind hills, 0 Off / 1 On",
+    ),
     // MONKEY (wet): rain darkens and glosses sky-exposed surfaces and rings the water. Default 1
     // (only visible while it rains or the ground dries); the Graphics preset's High sets 1.
     ours(

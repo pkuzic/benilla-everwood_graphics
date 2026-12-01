@@ -3,6 +3,7 @@
 //! | cvar | values | default | env override (wins for the session) | what |
 //! |---|---|---|---|---|
 //! | `monkeyCullSize` | 0 off / scale 0.25..4 | 1 | `WOW_PERF_CULL_SIZE` | size-scaled fade of doodads above 7 yd ([`crate::model_fade::SizeCullLaw`]) |
+//! | `monkeyOcclusion` | 0 / 1 | 1 | `WOW_PERF_OCCLUSION` | terrain horizon occlusion of doodads, WMO groups, terrain cells and liquid ([`crate::perf_horizon`]) |
 //! | `monkeyZoneFog` | 0 / 1 | 1 | `WOW_PERF_ZONE_FOG` | per-zone fog table ([`crate::lighting::zone_fog`]) and the fog wall: doodads wholly past the scene fog end (solid fog colour) are not drawn |
 //!
 //! Off is the previous behaviour exactly. The settings are process atomics written by the cvar
@@ -12,8 +13,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-/// `f32::to_bits(1.0)`.
-const ONE_BITS: u32 = 0x3f80_0000;
+/// The lane's default: on in the game, OFF in this crate's unit tests, whose parallel threads share
+/// these process atomics (a lighting test publishing a fog wall must not cull another test's
+/// doodads). The lane's own tests call the pure functions.
+const DEFAULT_ON: bool = !cfg!(test);
 
 /// `monkeyCullSize` as last written (the env override applied); `u32::MAX` = not yet written.
 static CULL_SIZE: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -57,7 +60,7 @@ pub fn cull_size() -> f32 {
         return 0.0;
     }
     match CULL_SIZE.load(Relaxed) {
-        u32::MAX => clamp_scale(env_cull_size().unwrap_or(f32::from_bits(ONE_BITS))),
+        u32::MAX => clamp_scale(env_cull_size().unwrap_or(if DEFAULT_ON { 1.0 } else { 0.0 })),
         bits => f32::from_bits(bits),
     }
 }
@@ -78,7 +81,28 @@ pub fn set_zone_fog(v: f32) {
 /// The per-zone fog table and the fog wall are on (default on).
 pub fn zone_fog_on() -> bool {
     match ZONE_FOG.load(Relaxed) {
-        u32::MAX => env_zone_fog().unwrap_or(true),
+        u32::MAX => env_zone_fog().unwrap_or(DEFAULT_ON),
+        v => v != 0,
+    }
+}
+
+/// `monkeyOcclusion` as last written; `u32::MAX` = not yet written.
+static OCCLUSION: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn env_occlusion() -> Option<bool> {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| env_f32("WOW_PERF_OCCLUSION").map(|v| v >= 0.5))
+}
+
+/// A `monkeyOcclusion` write; the env override, when set, wins for the session.
+pub fn set_occlusion(v: f32) {
+    OCCLUSION.store(u32::from(env_occlusion().unwrap_or(v >= 0.5)), Relaxed);
+}
+
+/// Terrain horizon occlusion is on (default on).
+pub fn occlusion_on() -> bool {
+    match OCCLUSION.load(Relaxed) {
+        u32::MAX => env_occlusion().unwrap_or(DEFAULT_ON),
         v => v != 0,
     }
 }

@@ -83,7 +83,9 @@ pub(super) fn apply_model_visibility(
     // itself, the particle gate and the retained pass's later scan (PostUpdate).
     crate::perf_cull::publish_size_law(view.farclip);
     let gen_now = crate::model_fade::size_cull_generation()
-        .wrapping_add(crate::perf_cull::fog_wall_generation().wrapping_mul(0x9E37_79B9));
+        .wrapping_add(crate::perf_cull::fog_wall_generation().wrapping_mul(0x9E37_79B9))
+        .wrapping_add((crate::perf_horizon::occluder_serial() as u32).wrapping_mul(0x85EB_CA77))
+        .wrapping_add(u32::from(crate::perf_cull::occlusion_on()) << 31);
     let law_still = *law_gen == gen_now;
     *law_gen = gen_now;
     let cam_view = cam.iter().next();
@@ -109,6 +111,14 @@ pub(super) fn apply_model_visibility(
     );
     // The placement the camera stands in, exempt from its own window gate.
     let own_instance = claim.0.map(|c| c.room.instance);
+    // MONKEY (perf P1): this frame's terrain horizon, built here (the first reader) from this
+    // frame's eye; off in a WMO interior claim.
+    let horizon = cam_pos.and_then(|eye| {
+        let allowed = crate::perf_cull::occlusion_on() && claim.0.is_none();
+        crate::perf_horizon::update_horizon(eye, view.farclip, allowed);
+        crate::perf_horizon::horizon_for(eye)
+    });
+    let horizon = horizon.as_deref();
     // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
     let unmarked: bevy::platform::collections::HashSet<Entity> = unmarked.read().collect();
     let unmarked = &unmarked;
@@ -148,17 +158,17 @@ pub(super) fn apply_model_visibility(
             let pos = xf.translation();
             // By the bounding sphere's nearest point, so a straddler stays drawn for the per-pixel
             // wall to dissolve. No `Aabb` for a frame after spawn: the origin stands in.
+            // MONKEY (perf P1): the bound once, for the far clip, the fog wall and the horizon.
+            let bound = aabb.map(|a| {
+                (
+                    xf.transform_point(Vec3::from(a.center)),
+                    Vec3::from(a.half_extents).length() * xf.affine().matrix3.x_axis.length(),
+                )
+            });
             let in_range = match (distance_culled, cam_pos, cam_fwd) {
                 (false, _, _) | (_, None, _) | (_, _, None) => true,
                 (true, Some(c), Some(fwd)) => {
-                    let (center, radius) = match aabb {
-                        Some(a) => (
-                            xf.transform_point(Vec3::from(a.center)),
-                            Vec3::from(a.half_extents).length()
-                                * xf.affine().matrix3.x_axis.length(),
-                        ),
-                        None => (pos, 0.0),
-                    };
+                    let (center, radius) = bound.unwrap_or((pos, 0.0));
                     // The particle draw-set gate reads the same rule, so no emitter outlives its
                     // doodad past the wall.
                     crate::view::within_farclip(view.farclip, c, fwd, center, radius)
@@ -215,9 +225,19 @@ pub(super) fn apply_model_visibility(
                     .and_then(crate::billboard::BillboardCard::follows)
                     .is_some_and(|o| matches!(card_owners.get(o), Ok(v) if !v.get()));
 
+            // MONKEY (perf P1): wholly behind the terrain horizon. A draw verdict only: shadow
+            // casting (`occludes` below) never reads it, and the camera's own building is exempt.
+            let behind_terrain = distance_culled
+                && !own_building
+                && match (horizon, bound) {
+                    (Some(h), Some((center, radius))) => h.hides(center, radius),
+                    _ => false,
+                };
+
             // `Inherited`, not `Visible`, so a hidden parent root still hides its children.
             let desired = if toggled_on
                 && in_range
+                && !behind_terrain
                 && fade_alpha > 0.0
                 && mat_factor > 0.0
                 && portal_visible
