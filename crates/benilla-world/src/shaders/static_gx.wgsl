@@ -783,11 +783,43 @@ fn ext_sel_get(sel: vec4<u32>, s: u32) -> u32 {
 // test, and widening it is a different question from how the survivors are ordered.
 fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
     let count = u32(wow_light.point_count.x);
+    // MONKEY (perf 1115 pick registers): the twelve ranks live in SCALAR locals, every index a
+    // constant. The old `array<f32, 12>` + `array<u32, 12>` with a dynamic insert index forced the
+    // driver to spill both to scratch memory in every static_gx fragment (measured: the pick cost
+    // ~4 ms in Stormwind at night whether it walked 157 lights or 41). `#ifdef GX_PICK_ARRAYS`
+    // (WOW_PERF_PICK_REGS=0) keeps the old body for A/B.
+#ifdef GX_PICK_ARRAYS
     var sel = array<u32, EXT_SEL_K>();
     var sd = array<f32, EXT_SEL_K>();
     for (var s = 0u; s < EXT_SEL_K; s = s + 1u) {
         sd[s] = 1e30;
     }
+#else
+    var pd0 = 1e30;
+    var ps0 = 0u;
+    var pd1 = 1e30;
+    var ps1 = 0u;
+    var pd2 = 1e30;
+    var ps2 = 0u;
+    var pd3 = 1e30;
+    var ps3 = 0u;
+    var pd4 = 1e30;
+    var ps4 = 0u;
+    var pd5 = 1e30;
+    var ps5 = 0u;
+    var pd6 = 1e30;
+    var ps6 = 0u;
+    var pd7 = 1e30;
+    var ps7 = 0u;
+    var pd8 = 1e30;
+    var ps8 = 0u;
+    var pd9 = 1e30;
+    var ps9 = 0u;
+    var pd10 = 1e30;
+    var ps10 = 0u;
+    var pd11 = 1e30;
+    var ps11 = 0u;
+#endif
     // MONKEY (perf 1115 light early-out): the table is sorted nearest-CAMERA-first and row 510
     // carries `[camera.xyz, max range]` (0 = off, WOW_PERF_LIGHT_EARLYOUT=0). A light farther from
     // the camera than |anchor-camera| + max range is out of range of the anchor (triangle
@@ -798,10 +830,37 @@ fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
         let lim = distance(anchor, pick_hdr.xyz) + pick_hdr.w + 1.0;
         pick_lim2 = lim * lim;
     }
-    for (var i = 0u; i < count; i = i + 1u) {
-        let pick_dc = wow_light.points[2u * i].xyz - pick_hdr.xyz;
-        if (dot(pick_dc, pick_dc) > pick_lim2) {
-            break;
+    // MONKEY (perf 1115 light grid): when `lighting::monkey_light_grid` packed a grid (room-claim
+    // table, header word 0 = 1) and the anchor falls inside it, walk only that cell's list: every
+    // light whose range reaches the cell horizontally, in ascending table index, interior fixtures
+    // left out. Candidacy below is unchanged, so the selection is bit-identical to the full walk.
+    var grid_on = false;
+    var grid_off = 0u;
+    var iters = count;
+    if (room_claims[LIGHT_GRID_START] == 1u) {
+        let g_o = vec2<f32>(bitcast<f32>(room_claims[LIGHT_GRID_START + 1u]),
+                            bitcast<f32>(room_claims[LIGHT_GRID_START + 2u]));
+        let g_c = floor((anchor.xz - g_o) / bitcast<f32>(room_claims[LIGHT_GRID_START + 3u]));
+        if (all(g_c >= vec2<f32>(0.0)) && all(g_c < vec2<f32>(f32(LIGHT_GRID_N)))) {
+            let rec = room_claims[LIGHT_GRID_START + 4u + u32(g_c.y) * LIGHT_GRID_N + u32(g_c.x)];
+            grid_on = true;
+            grid_off = rec & 0xffffu;
+            iters = rec >> 16u;
+        }
+    }
+    for (var j = 0u; j < iters; j = j + 1u) {
+        var i = j;
+        if (grid_on) {
+            let e = grid_off + j;
+            i = (room_claims[LIGHT_GRID_LIST + (e >> 2u)] >> (8u * (e & 3u))) & 255u;
+            if (i >= count) {
+                continue;
+            }
+        } else {
+            let pick_dc = wow_light.points[2u * i].xyz - pick_hdr.xyz;
+            if (dot(pick_dc, pick_dc) > pick_lim2) {
+                break;
+            }
         }
         // MONKEY (light lanes): skip INTERIOR fixtures (colour row `.w > 0.5`) — mirrored from
         // wow_model.wgsl. This is the EXTERIOR doodad/MODD-prop family (a WMO surface takes
@@ -831,6 +890,7 @@ fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
         // the set is full - ONE comparison, i.e. cheaper than the three the old cascade spent, so
         // widening K did not make the common case more expensive. Exactly equivalent to letting the
         // scan run: `d2 >= sd[K-1]` is precisely the condition under which it returns `r = K`.
+#ifdef GX_PICK_ARRAYS
         if (d2 >= sd[EXT_SEL_K - 1u]) {
             continue;
         }
@@ -849,15 +909,155 @@ fn point_light_pick(anchor: vec3<f32>, box: f32) -> vec4<u32> {
             sd[r] = d2;
             sel[r] = i;
         }
+#else
+        // Exact shift-insert: the first rank the candidate strictly beats takes it, and from there
+        // every later rank shifts down one (`ins` stays set), the last one falling off - the same
+        // order, ties included, as the array insertion above.
+        if (d2 >= pd11) {
+            continue;
+        }
+        var cd = d2;
+        var ci = i;
+        var ins = false;
+        {
+            let lt = ins || cd < pd0;
+            ins = lt;
+            let td = pd0;
+            let ti = ps0;
+            pd0 = select(pd0, cd, lt);
+            ps0 = select(ps0, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd1;
+            ins = lt;
+            let td = pd1;
+            let ti = ps1;
+            pd1 = select(pd1, cd, lt);
+            ps1 = select(ps1, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd2;
+            ins = lt;
+            let td = pd2;
+            let ti = ps2;
+            pd2 = select(pd2, cd, lt);
+            ps2 = select(ps2, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd3;
+            ins = lt;
+            let td = pd3;
+            let ti = ps3;
+            pd3 = select(pd3, cd, lt);
+            ps3 = select(ps3, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd4;
+            ins = lt;
+            let td = pd4;
+            let ti = ps4;
+            pd4 = select(pd4, cd, lt);
+            ps4 = select(ps4, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd5;
+            ins = lt;
+            let td = pd5;
+            let ti = ps5;
+            pd5 = select(pd5, cd, lt);
+            ps5 = select(ps5, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd6;
+            ins = lt;
+            let td = pd6;
+            let ti = ps6;
+            pd6 = select(pd6, cd, lt);
+            ps6 = select(ps6, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd7;
+            ins = lt;
+            let td = pd7;
+            let ti = ps7;
+            pd7 = select(pd7, cd, lt);
+            ps7 = select(ps7, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd8;
+            ins = lt;
+            let td = pd8;
+            let ti = ps8;
+            pd8 = select(pd8, cd, lt);
+            ps8 = select(ps8, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd9;
+            ins = lt;
+            let td = pd9;
+            let ti = ps9;
+            pd9 = select(pd9, cd, lt);
+            ps9 = select(ps9, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd10;
+            ins = lt;
+            let td = pd10;
+            let ti = ps10;
+            pd10 = select(pd10, cd, lt);
+            ps10 = select(ps10, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+        {
+            let lt = ins || cd < pd11;
+            ins = lt;
+            let td = pd11;
+            let ti = ps11;
+            pd11 = select(pd11, cd, lt);
+            ps11 = select(ps11, ci, lt);
+            cd = select(cd, td, lt);
+            ci = select(ci, ti, lt);
+        }
+#endif
     }
     // Pack low-byte-first, `EXT_SEL_EMPTY` for a rank nothing reached. No real index can collide
     // with the sentinel: the live table caps at 255 (`MAX_LIVE_POINT_LIGHTS`).
+#ifdef GX_PICK_ARRAYS
     var packed = vec4<u32>(0u, 0u, 0u, 0u);
     for (var s = 0u; s < EXT_SEL_K; s = s + 1u) {
         let idx = select(EXT_SEL_EMPTY, sel[s], sd[s] <= 9.9e29);
         packed[s >> 2u] |= idx << (8u * (s & 3u));
     }
     return packed;
+#else
+    return vec4<u32>(
+        (select(EXT_SEL_EMPTY, ps0, pd0 <= 9.9e29) << 0u) | (select(EXT_SEL_EMPTY, ps1, pd1 <= 9.9e29) << 8u) | (select(EXT_SEL_EMPTY, ps2, pd2 <= 9.9e29) << 16u) | (select(EXT_SEL_EMPTY, ps3, pd3 <= 9.9e29) << 24u),
+        (select(EXT_SEL_EMPTY, ps4, pd4 <= 9.9e29) << 0u) | (select(EXT_SEL_EMPTY, ps5, pd5 <= 9.9e29) << 8u) | (select(EXT_SEL_EMPTY, ps6, pd6 <= 9.9e29) << 16u) | (select(EXT_SEL_EMPTY, ps7, pd7 <= 9.9e29) << 24u),
+        (select(EXT_SEL_EMPTY, ps8, pd8 <= 9.9e29) << 0u) | (select(EXT_SEL_EMPTY, ps9, pd9 <= 9.9e29) << 8u) | (select(EXT_SEL_EMPTY, ps10, pd10 <= 9.9e29) << 16u) | (select(EXT_SEL_EMPTY, ps11, pd11 <= 9.9e29) << 24u),
+        0u,
+    );
+#endif
 }
 
 // The evaluation half — the byte-verified falloff `1/(0.7d + 0.03d²)` × `max(N·L, 0)` × the
@@ -1231,6 +1431,11 @@ const MONKEY_INDEX_SLOTS: u32 = 4096u;
 const MONKEY_INDEX_STRIDE: u32 = 2u + MONKEY_MASK_WORDS;
 const MONKEY_UNGATED: u32 = MONKEY_CLAIM_WORDS + 1u;
 const MONKEY_INDEX_START: u32 = MONKEY_UNGATED + MONKEY_MASK_WORDS;
+// MONKEY (perf 1115 light grid): must match `lighting::monkey_light_grid::{GRID_START, GRID_N,
+// GRID_LIST}` (GRID_START = the room index's MONKEY_TABLE_WORDS).
+const LIGHT_GRID_N: u32 = 28u;
+const LIGHT_GRID_START: u32 = MONKEY_INDEX_START + 4096u * (2u + MONKEY_MASK_WORDS);
+const LIGHT_GRID_LIST: u32 = LIGHT_GRID_START + 4u + LIGHT_GRID_N * LIGHT_GRID_N;
 
 fn monkey_room_index(room_inst: u32, room_group: u32) -> u32 {
     if (room_claims[MONKEY_CLAIM_WORDS] == 0u || room_group == 0u) {
@@ -1990,12 +2195,14 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     // Enhanced exterior WMO ranks at the receiving fragment, within the existing 48 yd reach.
     // Props keep their placement pick, interior receivers their room lane, Classic its old pick.
     var exterior_selection = in.ext_sel;
-    if ((in.word & WORD_WMO) != 0u && (in.word & WORD_INTERIOR) == 0u && fract(wow_light.monkey.misc.x) > 0.0) {
+    if ((in.word & WORD_WMO) != 0u && (in.word & WORD_INTERIOR) == 0u && fract(wow_light.monkey.misc.x) > 0.0
+        && room_claims[LIGHT_GRID_START] < 2u) {
         exterior_selection = point_light_pick(in.world_position.xyz, 0.0);
     }
     // MONKEY (local-light consistency): the selected exterior lights per fragment, never
     // re-ranked; at night the torch-shadowed evaluation of the same entries blends in.
-    let points_bound = ext_sel_get(exterior_selection, 0u) != EXT_SEL_EMPTY;
+    let points_bound = ext_sel_get(exterior_selection, 0u) != EXT_SEL_EMPTY
+        && !((in.word & WORD_WMO) != 0u && (in.word & WORD_INTERIOR) == 0u && room_claims[LIGHT_GRID_START] == 3u);
     var point_lit = vec3<f32>(0.0);
     if (points_bound) {
         // MONKEY (model relief): the points light the shading normal.

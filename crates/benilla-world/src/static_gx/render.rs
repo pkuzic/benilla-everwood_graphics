@@ -492,6 +492,10 @@ fn prepare_static_gx(
                 if crate::perf_switch::enabled("WOW_PERF_GX_ONE_TAP") {
                     defs.push(ShaderDefVal::from("GX_ONE_TAP"));
                 }
+                // MONKEY (perf 1115 pick registers): `WOW_PERF_PICK_REGS=0` = the old array pick.
+                if !crate::perf_switch::enabled("WOW_PERF_PICK_REGS") {
+                    defs.push(ShaderDefVal::from("GX_PICK_ARRAYS"));
+                }
                 let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
                     label: Some(
                         format!("static_gx c{} t{}", u8::from(cutout), u8::from(two_sided)).into(),

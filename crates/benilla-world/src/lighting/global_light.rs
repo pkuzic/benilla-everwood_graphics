@@ -22,7 +22,11 @@ use crate::view::WorldCamera;
 
 #[path = "monkey_room_index.rs"]
 mod monkey_room_index;
-use monkey_room_index::{monkey_build_index, MONKEY_CLAIM_WORDS, MONKEY_TABLE_WORDS};
+use monkey_room_index::{monkey_build_index, MONKEY_CLAIM_WORDS};
+// MONKEY (perf 1115 light grid): appended after the room index; see the module header.
+#[path = "monkey_light_grid.rs"]
+mod monkey_light_grid;
+use monkey_light_grid::{monkey_build_grid, GRID_TABLE_WORDS};
 
 /// The shared light, std430-packed as `vec4<f32>` rows (all `vec4`, so std430 equals std140). Every
 /// shader that binds the buffer (`wow_model`, `terrain`, `liquid`, `wdl`, `wow_effect`,
@@ -326,19 +330,19 @@ pub const CLAIM_ENTRY_SHIFT: u32 = 17;
 /// three shaders plus the portrait booth and must never be resized, and only `static_gx` reads
 /// this. `static_gx::render` owns the buffer and the binding.
 #[derive(Resource, Clone, ExtractResource)]
-pub struct RoomClaimTable(pub Box<[u32; MONKEY_TABLE_WORDS]>);
+pub struct RoomClaimTable(pub Box<[u32; GRID_TABLE_WORDS]>);
 
 /// MONKEY (room gate): the claim table's byte size — the one place `static_gx::render` sizes its
 /// GPU buffer from, so the table cannot grow here and leave the binding short (a bound storage
 /// buffer smaller than the shader's runtime-sized array fails validation at draw time, which
 /// vanishes every building).
 pub fn room_claim_bytes() -> u64 {
-    (MONKEY_TABLE_WORDS * std::mem::size_of::<u32>()) as u64
+    (GRID_TABLE_WORDS * std::mem::size_of::<u32>()) as u64
 }
 
 impl Default for RoomClaimTable {
     fn default() -> Self {
-        Self(Box::new([0; MONKEY_TABLE_WORDS]))
+        Self(vec![0; GRID_TABLE_WORDS].into_boxed_slice().try_into().unwrap())
     }
 }
 
@@ -1706,6 +1710,9 @@ fn build_light_data(
         // Zero header selects the unchanged full-scan shader path for same-build measurement.
         claims.0[MONKEY_CLAIM_WORDS..].fill(0);
     }
+    // MONKEY (perf 1115 light grid): after the room index (which clears everything past the claim
+    // records). Header word 0 = 0 keeps `point_light_pick`'s full walk.
+    monkey_build_grid(&mut claims.0[..], &fresh.points, pts.len(), cam_pos.x, cam_pos.z);
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame.
     // MONKEY (room diagnostics): `=all` prints every committed row once a second, including
     // lane/claim/fade data. Eight nearest-to-camera rows can omit the hearth under investigation.
