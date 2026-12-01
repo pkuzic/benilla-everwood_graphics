@@ -1976,7 +1976,8 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             // card stays low in its model, where the law's height term gives little.
             let cutout_doodad = (pbr_input.material.flags >> 29u) == 1u
                 || (snow_markers & 1024u) != 0u;
-            if ((snow_markers & 32768u) != 0u || cutout_doodad) {
+            if ((snow_markers & 32768u) != 0u || cutout_doodad
+                || wet_hook::snow_green_plant(base_tex.rgb)) {
                 snow_w = max(snow_w, wet_hook::snow_foliage_amount(snow_n, in.world_position.xyz,
                     in.snow_h, snow_cover));
             } else {

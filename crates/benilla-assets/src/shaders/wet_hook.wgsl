@@ -277,6 +277,20 @@ fn snow_frost(world_pos: vec3<f32>, cover: f32) -> f32 {
     return 0.2 * cover * (0.4 + 1.2 * field);
 }
 
+// MONKEY (snow bush): a green-dominant texel of an exterior doodad is a plant (bush, hedge, shrub,
+// grass card) whatever its model name or blend; the receivers feed it the foliage law. Moss and
+// ivy on props go white with it, which is right under snow.
+fn snow_green_plant(rgb: vec3<f32>) -> bool {
+    return rgb.g > 0.08 && rgb.g > rgb.r * 1.1 && rgb.g > rgb.b * 1.15;
+}
+
+// MONKEY (snow bush): a low plant (shrub, hedge, bush: top within ~2 yards of its origin) has no
+// "crown" for the height term to reach, so it stayed green. Below 2 yards the term holds at 0.9,
+// fading out by 3.5; a tree crown (term > 0.9 above ~3 yards) keeps its existing curve.
+fn snow_low_plant_term(height: f32) -> f32 {
+    return 0.9 * (1.0 - smoothstep(2.0, 3.5, height));
+}
+
 fn snow_foliage_amount(n: vec3<f32>, world_pos: vec3<f32>, height: f32, cover: f32) -> f32 {
     if (cover <= 0.0) {
         return 0.0;
@@ -287,7 +301,7 @@ fn snow_foliage_amount(n: vec3<f32>, world_pos: vec3<f32>, height: f32, cover: f
     // every way and their normals are often baked as a sphere round the trunk, so the up term
     // alone left the lower crown green.
     let up = smoothstep(-0.35, 0.6, n.y);
-    let w = cover * (0.45 * up + 0.55 * snow_height_term(height));
+    let w = cover * (0.45 * up + 0.55 * max(snow_height_term(height), snow_low_plant_term(height)));
     return clamp(1.35 * w * (0.55 + 0.9 * field) + snow_frost(world_pos, cover), 0.0, 0.95);
 }
 

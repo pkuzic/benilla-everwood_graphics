@@ -2173,7 +2173,18 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         let snow_cover = wow_light.monkey.wet_a.w;
         let snow_n = wow_normalize(in.world_normal);
         var snow_w = wet_hook::snow_amount(snow_n, in.world_position.xyz, 1.0, snow_cover);
-        if ((in.word & WORD_FOLIAGE_WIND) != 0u) {
+        // MONKEY (snow bush): the leaf test no longer rides the model NAME alone. A bush whose
+        // path misses the name list (or whose card is not alpha-tested, e.g. a solid hedge mesh)
+        // took only the 20% frost and stayed green. Any exterior M2 doodad batch whose texel is
+        // green-dominant (`wet_hook::snow_green_plant`) or alpha-tested takes the foliage law too.
+        var plant_batch = (in.word & WORD_FOLIAGE_WIND) != 0u;
+        if ((in.word & WORD_WMO) == 0u) {
+#ifdef GX_CUTOUT
+            plant_batch = true;
+#endif
+            plant_batch = plant_batch || wet_hook::snow_green_plant(base.rgb);
+        }
+        if (plant_batch) {
             snow_w = max(snow_w, wet_hook::snow_foliage_amount(snow_n, in.world_position.xyz,
                 in.snow_h, snow_cover));
         } else if ((in.word & WORD_WMO) == 0u) {
