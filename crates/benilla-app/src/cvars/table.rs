@@ -794,6 +794,14 @@ pub(crate) const REGISTERED: &[Registered] = &[
         "0",
         "benilla's own: distance fog, 0 Classic (1.12 linear) / 1 Modern (soft, sun-coloured horizon)",
     ),
+    // MONKEY (perf P1): the size-scaled distance fade of doodads above 7 yd radius (big trees,
+    // rocks, tents): 0 = the reference (they draw to the far clip), else a scale on the 60 yd per
+    // yd of radius band start. Default 1; changes nothing at farclip 350. `WOW_PERF_CULL_SIZE` wins.
+    ours(
+        "monkeyCullSize",
+        "1",
+        "benilla's own: fade big doodads by size at long view distance, 0 Off / 0.25..4 scale (1 = default)",
+    ),
     // MONKEY (wet): rain darkens and glosses sky-exposed surfaces and rings the water. Default 1
     // (only visible while it rains or the ground dries); the Graphics preset's High sets 1.
     ours(

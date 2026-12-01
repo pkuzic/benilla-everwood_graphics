@@ -343,6 +343,8 @@ pub struct StaticGx {
     fade_events: [u32; 3],
     /// [`StaticGx::flush_now`]'s request, cleared by the next flush.
     flush_now: bool,
+    /// MONKEY (perf P1): the size-cull law generation the fader bands were derived under.
+    law_gen: u32,
 }
 
 /// The divert hook's per-call facts, gathered at `assemble.rs`'s gate.
@@ -587,8 +589,10 @@ impl StaticGx {
         let fader_uid = b.fade.as_ref().map(|_| b.object.id);
         if let Some(seed) = b.fade {
             // Only faders carry a seed; a band-less radius reads as always steady.
+            // MONKEY (perf P1): neutral in the ring's (min, max) fold, so a band-less size fader
+            // (cull off, or its band past the far clip) never keeps its cell walking.
             let (near, far) =
-                crate::model_fade::fade_band(seed.radius).unwrap_or((f32::MAX, f32::MAX));
+                crate::model_fade::fade_band(seed.radius).unwrap_or((f32::MAX, 0.0));
             let uid = b.object.id;
             let is_new = !entry.faders.contains_key(&uid);
             let fader = entry.faders.entry(uid).or_insert_with(|| GxFader {
@@ -717,6 +721,27 @@ impl StaticGx {
                 cell.settled = None;
                 cell.bits_stale = true;
             }
+        }
+    }
+
+    /// MONKEY (perf P1): the size-cull law moved (cvar, far clip): re-derive every fader's band
+    /// and its cell's ring, and make the scan revisit each cell once.
+    pub(crate) fn rering_faders(&mut self) {
+        for cell in self.cells.values_mut() {
+            if cell.faders.is_empty() {
+                continue;
+            }
+            for f in cell.faders.values_mut() {
+                let (near, far) =
+                    crate::model_fade::fade_band(f.radius).unwrap_or((f32::MAX, 0.0));
+                f.near = near;
+                f.far = far;
+            }
+            cell.ring = cell
+                .faders
+                .values()
+                .fold((f32::MAX, 0.0), |(n, x), f| (n.min(f.near), x.max(f.far)));
+            cell.settled = None;
         }
     }
 

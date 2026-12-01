@@ -363,7 +363,10 @@ pub fn spawn_model_entities(
                     crate::static_gx::GxSite::Doodad { owner }
                         if !is_wmo && class.merges() && !class.interior_prop =>
                     {
-                        let fade_seed = (!class.never_fade
+                        // MONKEY (perf P1): a 7 to 40 yd doodad carries a seed too, so the
+                        // size-scaled cull can exile and fade it like a reference fader.
+                        let fade_seed = ((!class.never_fade
+                            || crate::model_fade::may_size_cull(fade.radius))
                             && !crate::static_gx::fade_lane_disabled())
                         .then(|| crate::static_gx::GxFadeSeed {
                             radius: fade.radius,

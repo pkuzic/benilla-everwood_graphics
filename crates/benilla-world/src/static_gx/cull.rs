@@ -168,6 +168,12 @@ pub(super) fn cull_cells(
     for e in gx.pending_despawn.drain(..) {
         commands.entity(e).try_despawn();
     }
+    // MONKEY (perf P1): a size-cull law change re-derives the fader bands before the scan.
+    let gen_now = crate::model_fade::size_cull_generation();
+    if gx.law_gen != gen_now {
+        gx.law_gen = gen_now;
+        gx.rering_faders();
+    }
     let cam_view = cam.iter().next();
     let StaticGx {
         cells,
@@ -488,11 +494,16 @@ pub(super) fn cull_cells(
     {
         let world = &gx.world;
         let mut cell_items = 0usize;
+        let mut cell_killed = 0usize;
         let (mut prop_regions, mut prop_items) = (0usize, 0usize);
         for vis in &world.visible {
             match vis {
                 GxDoodadVis::Cell(c) => {
                     cell_items += world.cells.get(c).map_or(0, |d| d.draws.len());
+                    // MONKEY (perf P1): killed (faded-out) items are admitted but never drawn.
+                    cell_killed += world.cells.get(c).map_or(0, |d| {
+                        d.killed.iter().map(|w| w.count_ones() as usize).sum::<usize>()
+                    });
                 }
                 GxDoodadVis::Prop(e, sel) => {
                     prop_regions += 1;
@@ -537,7 +548,7 @@ pub(super) fn cull_cells(
         }
         let ev = gx.fade_events;
         println!(
-            "GX_CENSUS cells={}/{} cell_items={cell_items} wmo_regions={}/{} \
+            "GX_CENSUS cells={}/{} cell_items={cell_items} cell_killed={cell_killed} wmo_regions={}/{} \
              wmo_groups={wmo_groups} wmo_items={wmo_items} \
              prop_regions={prop_regions}/{} prop_items={prop_items} \
              faders={fs}s/{fx}x/{fg}g fade_events={}x/{}s/{}g",

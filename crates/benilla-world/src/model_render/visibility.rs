@@ -74,8 +74,16 @@ pub(super) fn apply_model_visibility(
         ),
         Without<ModelPart>,
     >,
+    // MONKEY (perf P1): the size-cull law's generation; a law change re-walks every part.
+    mut law_gen: Local<u32>,
 ) {
     let m = &debug.models;
+    // MONKEY (perf P1): this system holds the far clip, so it publishes the size-cull law for
+    // itself, the particle gate and the retained pass's later scan (PostUpdate).
+    crate::perf_cull::publish_size_law(view.farclip);
+    let gen_now = crate::model_fade::size_cull_generation();
+    let law_still = *law_gen == gen_now;
+    *law_gen = gen_now;
     let cam_view = cam.iter().next();
     let cam_t = cam_view.as_ref().map(|(t, _, _)| t);
     // Every whole-scene input still since last frame: a part whose own row is still too would
@@ -83,7 +91,8 @@ pub(super) fn apply_model_visibility(
     // runs before propagation, so a teleport's move shows only there.
     let scene_still = cam_view.as_ref().is_some_and(|(t, p, l)| {
         !t.is_changed() && !p.is_changed() && !l.as_ref().is_some_and(|l| l.is_changed())
-    }) && !debug.is_changed()
+    }) && law_still
+        && !debug.is_changed()
         && !view.is_changed()
         && !windows.is_changed()
         && !claim.is_changed()

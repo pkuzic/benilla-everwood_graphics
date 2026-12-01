@@ -39,8 +39,9 @@ const BUCKETS: [(f32, f32, f32); 3] = [
 /// The distance-fade alpha of a doodad of `radius` yd (placement scale applied) whose centre is
 /// `horiz_dist` yd away in the horizontal plane (the reference ignores height). `0.0` means cull.
 pub fn doodad_fade_alpha(radius: f32, horiz_dist: f32) -> f32 {
+    // MONKEY (perf P1): above the reference's last bucket, the size-scaled cull (off = 1.0).
     if radius > NEVER_FADE_RADIUS {
-        return 1.0;
+        return SizeCullLaw::current().alpha(radius, horiz_dist);
     }
     let d = horiz_dist - radius;
     let (_, start, range) = BUCKETS
@@ -56,7 +57,8 @@ pub fn doodad_fade_alpha(radius: f32, horiz_dist: f32) -> f32 {
 /// `BUCKETS` rows, so the retained static pass that rings its cells on them cannot disagree.
 pub fn fade_band(radius: f32) -> Option<(f32, f32)> {
     if radius > NEVER_FADE_RADIUS {
-        return None;
+        // MONKEY (perf P1): the size-scaled band while the cull is on; `None` (steady) when off.
+        return SizeCullLaw::current().band(radius);
     }
     let (_, start, range) = BUCKETS
         .iter()
@@ -64,6 +66,109 @@ pub fn fade_band(radius: f32) -> Option<(f32, f32)> {
         .find(|(max_r, _, _)| radius <= *max_r)
         .unwrap_or((NEVER_FADE_RADIUS, 150.0, 50.0));
     Some((start + radius, start + radius + range))
+}
+
+// ---- MONKEY (perf P1): the size-scaled distance cull (cvar `monkeyCullSize`) ----
+//
+// The reference stops fading at a 7 yd radius: everything bigger (big trees, rocks, wagons, tents)
+// draws to the far-clip wall, which at our 1497 yd ceiling is most of the doodad cost. Above
+// `NEVER_FADE_RADIUS` and up to `SIZE_CULL_MAX_RADIUS` a doodad fades out over the same kind of
+// band as the reference's buckets, starting at `SIZE_CULL_YD_PER_YD × scale × radius` yards (a
+// 10 yd tree at 600 to 750, a 20 yd hill-rock at 1200 to 1500), so the screen size it vanishes at
+// is the same for every size. A band starting past the far clip is no band (the wall decides,
+// exactly as before). The small buckets (≤ 7 yd) are untouched, and at the default farclip (350)
+// nothing changes. The scale lives in process atomics so the two fade authorities (entity
+// `apply_model_visibility`, retained `static_gx::cull`) and the particle gate read one law.
+
+/// Above this radius (yd) a doodad never size-culls: huge set pieces stay to the wall.
+pub const SIZE_CULL_MAX_RADIUS: f32 = 40.0;
+/// Band start in yards per yard of radius at scale 1.
+pub const SIZE_CULL_YD_PER_YD: f32 = 60.0;
+/// Band length as a fraction of its start (the reference's 150 + 50 is a third; a quarter here,
+/// since these bands are far longer).
+const SIZE_CULL_RANGE_FRAC: f32 = 0.25;
+/// Never closer than this (yd): just past the reference's last bucket (150 to 200 + radius).
+const SIZE_CULL_MIN_START: f32 = 220.0;
+
+static SIZE_CULL_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SIZE_CULL_FARCLIP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x43af_0000); // 350.0
+static SIZE_CULL_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// One snapshot of the size-cull inputs: `scale` 0 = off (the reference law, bit for bit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeCullLaw {
+    pub scale: f32,
+    pub farclip: f32,
+}
+
+impl SizeCullLaw {
+    /// The published law.
+    pub fn current() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            scale: f32::from_bits(SIZE_CULL_SCALE.load(Relaxed)),
+            farclip: f32::from_bits(SIZE_CULL_FARCLIP.load(Relaxed)),
+        }
+    }
+
+    /// Publish a law; bumps [`size_cull_generation`] only on a change.
+    pub fn publish(self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if Self::current() == self {
+            return;
+        }
+        SIZE_CULL_SCALE.store(self.scale.to_bits(), Relaxed);
+        SIZE_CULL_FARCLIP.store(self.farclip.to_bits(), Relaxed);
+        SIZE_CULL_GEN.fetch_add(1, Relaxed);
+    }
+
+    /// `(start, range)` of a doodad's band in yd past its radius, or `None` (never fades).
+    fn start_range(&self, radius: f32) -> Option<(f32, f32)> {
+        if self.scale <= 0.0 || radius <= NEVER_FADE_RADIUS || radius > SIZE_CULL_MAX_RADIUS {
+            return None;
+        }
+        let start = (SIZE_CULL_YD_PER_YD * self.scale * radius).max(SIZE_CULL_MIN_START);
+        let range = start * SIZE_CULL_RANGE_FRAC;
+        // A band that cannot finish inside the far clip is left to the wall: no half-faded
+        // silhouette parked on the horizon.
+        if start + radius + range >= self.farclip {
+            return None;
+        }
+        Some((start, range))
+    }
+
+    /// The fade alpha, the reference buckets' shape: `1 - (d - r - start) / range`.
+    pub fn alpha(&self, radius: f32, horiz_dist: f32) -> f32 {
+        match self.start_range(radius) {
+            Some((start, range)) => (1.0 - (horiz_dist - radius - start) / range).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    /// The `(near, far)` centre distances of the band, as [`fade_band`].
+    pub fn band(&self, radius: f32) -> Option<(f32, f32)> {
+        self.start_range(radius)
+            .map(|(start, range)| (start + radius, start + radius + range))
+    }
+}
+
+/// Bumped on every law change: a cached fade verdict older than this must be re-derived.
+pub fn size_cull_generation() -> u32 {
+    SIZE_CULL_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Spawn-time: can this radius ever fade (reference bucket, or size-cull eligible)? A placement
+/// that can enters the retained pass with its exile seed. `WOW_PERF_CULL_SIZE=0` restores the
+/// reference split exactly (no seeds above 7 yd), for an A/B of the spawn side too.
+pub fn may_size_cull(radius: f32) -> bool {
+    radius > NEVER_FADE_RADIUS && radius <= SIZE_CULL_MAX_RADIUS && size_cull_compiled_on()
+}
+
+/// `WOW_PERF_CULL_SIZE=0` turns the whole lane off for the session (spawn and law).
+pub fn size_cull_compiled_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::perf_switch::enabled("WOW_PERF_CULL_SIZE"))
 }
 
 /// A render-alpha ramp on one part's `MeshTag`, drawn on the blend twin while `α < 1`
@@ -1134,6 +1239,37 @@ mod tests {
             assert!(mid > 0.0 && mid < 1.0, "r={radius} mid={mid}");
         }
         assert_eq!(fade_band(7.01), None, "never-faders have no band");
+    }
+
+    /// MONKEY (perf P1): off is the reference; on, a big doodad fades at 60 yd per yd of radius,
+    /// never with a band the far clip would cut, never at or below 7 yd or above 40 yd.
+    #[test]
+    fn size_cull_law_scales_with_radius_and_respects_the_wall() {
+        let off = SizeCullLaw { scale: 0.0, farclip: 1497.0 };
+        assert_eq!(off.alpha(10.0, 5000.0), 1.0);
+        assert_eq!(off.band(10.0), None);
+        let on = SizeCullLaw { scale: 1.0, farclip: 1497.0 };
+        // 10 yd: start 600 past the radius, range 150.
+        assert_eq!(on.band(10.0), Some((610.0, 760.0)));
+        assert_eq!(on.alpha(10.0, 609.0), 1.0);
+        assert!((on.alpha(10.0, 685.0) - 0.5).abs() < 1e-5);
+        assert_eq!(on.alpha(10.0, 761.0), 0.0);
+        assert_eq!(on.band(7.0), None, "the reference buckets own <= 7 yd");
+        let (n10, _) = on.band(10.0).unwrap();
+        let (n15, _) = on.band(15.0).unwrap();
+        assert!(n15 > n10, "bigger fades farther");
+        // A band past the far clip is no band: 20 yd at 1200 + 300 > 1497.
+        assert_eq!(on.band(20.0), None);
+        assert_eq!(on.band(41.0), None, "above the cap");
+        // At the default far clip nothing big fades.
+        let near_wall = SizeCullLaw { scale: 1.0, farclip: 350.0 };
+        assert_eq!(near_wall.band(8.0), None);
+        // The band summarises the alpha a yard past each edge.
+        for r in [7.5, 9.0, 12.0, 16.0] {
+            let (n, f) = on.band(r).unwrap();
+            assert_eq!(on.alpha(r, n - 1.0), 1.0);
+            assert_eq!(on.alpha(r, f + 1.0), 0.0);
+        }
     }
 
     #[test]

@@ -167,6 +167,8 @@ impl CvarCallbacks<'_> {
                 e.reborrow(),
             );
         }
+        // MONKEY (perf P1): the long-view cull rows.
+        crate::monkey_gfx::on_cvar_perf(ev);
         // MONKEY (skybox): `zoneSkyboxes`.
         if let Some(forced) = self.zone_override.as_deref() {
             let zone = self.zone_skyboxes.as_mut().map(|z| z.reborrow());
