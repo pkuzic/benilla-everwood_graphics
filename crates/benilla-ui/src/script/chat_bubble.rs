@@ -148,6 +148,12 @@ impl UiScript {
 }
 
 /// Whether `frame` is a pooled bubble.
+/// MONKEY (perf P4): how many bubble frames there are; `by_frame` is never removed from, so an
+/// equal count is an equal set.
+pub(super) fn bubble_count(model: &Model) -> usize {
+    model.chat_bubbles.by_frame.len()
+}
+
 pub(super) fn is_bubble(model: &Model, frame: FrameHandle) -> bool {
     model.chat_bubbles.by_frame.contains_key(&frame)
 }

@@ -700,7 +700,7 @@ fn first_rect_diff(
     regions: &HashMap<RegionHandle, Rect>,
 ) -> Option<u32> {
     let mut ids: Vec<u32> = Vec::new();
-    for (h, r) in &model.frame_rects {
+    for (h, r) in model.frame_rects.iter() {
         if frames.get(h) != Some(r) {
             ids.extend(model.frame_to_id.get(h));
         }
@@ -708,7 +708,7 @@ fn first_rect_diff(
     for h in frames.keys().filter(|h| !model.frame_rects.contains_key(h)) {
         ids.extend(model.frame_to_id.get(h));
     }
-    for (h, r) in &model.region_rects {
+    for (h, r) in model.region_rects.iter() {
         if regions.get(h) != Some(r) {
             ids.extend(model.region_to_id.get(h));
         }
@@ -719,7 +719,7 @@ fn first_rect_diff(
     {
         ids.extend(model.region_to_id.get(h));
     }
-    let differs = frames != &model.frame_rects || regions != &model.region_rects;
+    let differs = *frames != *model.frame_rects || *regions != *model.region_rects;
     ids.into_iter().min().or(differs.then_some(u32::MAX))
 }
 
@@ -1167,8 +1167,8 @@ impl UiScript {
         // owner's scale moved, which the cascade invalidates (`0x76ad06`).
         let fail_loose = |rh: RegionHandle,
                           arena: &crate::widget::WidgetArena,
-                          region_resolved: &mut HashMap<RegionHandle, Rect>,
-                          region_kept: &mut HashMap<RegionHandle, Rect>| {
+                          region_resolved: &mut crate::tracked::Tracked<HashMap<RegionHandle, Rect>>,
+                          region_kept: &mut crate::tracked::Tracked<HashMap<RegionHandle, Rect>>| {
             let Some(r) = arena.region(rh) else { return };
             if region_data.get(&rh).is_some_and(|d| !d.anchors.is_empty()) {
                 return;

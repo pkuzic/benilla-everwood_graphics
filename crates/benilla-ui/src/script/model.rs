@@ -180,7 +180,7 @@ pub(crate) struct Model {
     /// Each resolvable frame's rect from the last resolve, in layout units: the resolver's own,
     /// which its keep test, its getters and its anchors read; everything else reads
     /// [`Self::frame_rect`].
-    pub(crate) frame_rects: HashMap<FrameHandle, Rect>,
+    pub(crate) frame_rects: crate::tracked::Tracked<HashMap<FrameHandle, Rect>>,
     /// The anchor solver, kept across resolves so a steady round allocates nothing; scratch only.
     pub(crate) solver: LayoutSolver,
     /// Tier 2 of the resolve gate, the last converged inputs' fingerprint; `None` forces a resolve.
@@ -264,7 +264,7 @@ pub(crate) struct Model {
     /// Per text frame, its hyperlink buttons, live and free ([`super::hyperlink::LinkPool`]).
     pub(crate) link_buttons: HashMap<FrameHandle, super::hyperlink::LinkPool>,
     /// Region visuals (texture, colour, text) and layout (anchors, size, justify).
-    pub(crate) region_data: HashMap<RegionHandle, RegionData>,
+    pub(crate) region_data: crate::tracked::Tracked<HashMap<RegionHandle, RegionData>>,
     /// The textures the regions' slots hold, with their creation stamps ([`super::texel`]).
     pub(crate) texels: super::texel::Texels,
     /// Each frame's backdrop plate (`<Backdrop>` or `SetBackdrop`, the client's `frame+0x1ac`):
@@ -274,18 +274,18 @@ pub(crate) struct Model {
     /// (`+0x300`, `+0x320`, `+0x338`; [`super::font_block::own_font`]).
     pub(crate) own_fonts: HashMap<FrameHandle, super::font::FontId>,
     /// `CSimpleHTML`'s state: element fonts `+0x350`, link format `+0x360`, content nodes `+0x340`.
-    pub(crate) simple_html: simplehtml::SimpleHtmlStates,
+    pub(crate) simple_html: crate::tracked::Tracked<simplehtml::SimpleHtmlStates>,
     /// Every font object, named or a widget's own, with its links ([`super::font::Fonts`]).
     pub(crate) fonts: super::font::Fonts,
     /// Each region's rect while its valid bit is set: what its getters and a FontString's draw
     /// read (`GetRect 0x768320`, `0x7730b7`). A cleared region keeps its rect until its own next
     /// invalidate, as `ClearAllPoints` queues no resolve (`0x767620`). In layout units, as
     /// [`Self::frame_rects`]; [`Self::region_rect`] reads it in the root's.
-    pub(crate) region_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_rects: crate::tracked::Tracked<HashMap<RegionHandle, Rect>>,
     /// A Texture whose resolve failed: the rect its last good resolve placed it at, which it keeps
     /// drawing, as the failed resolve (`0x768d55`) leaves the quad `0x770670` wrote and its emit
     /// checks only its texture (`0x7706e0`). Dropped when it resolves again. In layout units.
-    pub(crate) region_kept_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_kept_rects: crate::tracked::Tracked<HashMap<RegionHandle, Rect>>,
 
     /// The next object id to mint; ids start at 1, since 0 is `SCREEN`.
     pub(crate) next_id: u32,
@@ -305,6 +305,9 @@ pub(crate) struct Model {
     /// Bumped each time a frame joins [`Self::on_update_frames`], so the walk notices a frame that
     /// gains an `OnUpdate` before its turn.
     pub(crate) on_update_joins: u64,
+    /// MONKEY (perf P4): the update walk's starting list, kept while nothing that places a frame
+    /// in it moved ([`super::update_walk::WalkCache`]).
+    pub(crate) walk_cache: super::update_walk::WalkCache,
     /// Frames with an `OnSizeChanged` script, kept by `SetScript`, for the resolve's size snapshot.
     pub(crate) on_size_changed_frames: Vec<FrameHandle>,
     /// Frames with an `OnUpdateModel` script, fired as a visible model pane paints (`0x76d1a0`).
@@ -1374,16 +1377,16 @@ impl Model {
             layout_solves: 0,
             layout_gate_walks: 0,
             layout_rounds: 0,
-            frame_rects: HashMap::new(),
+            frame_rects: Default::default(),
             link_buttons: HashMap::new(),
-            region_data: HashMap::new(),
+            region_data: Default::default(),
             texels: super::texel::Texels::default(),
             backdrops: HashMap::new(),
             own_fonts: HashMap::new(),
-            simple_html: simplehtml::SimpleHtmlStates::new(),
+            simple_html: Default::default(),
             fonts: super::font::Fonts::default(),
-            region_rects: HashMap::new(),
-            region_kept_rects: HashMap::new(),
+            region_rects: Default::default(),
+            region_kept_rects: Default::default(),
             next_id: 1,
             id_to_frame: IdMap::default(),
             frame_to_id: HashMap::new(),
@@ -1393,6 +1396,7 @@ impl Model {
             scripts: HashMap::new(),
             on_update_frames: Vec::new(),
             on_update_joins: 0,
+            walk_cache: Default::default(),
             on_size_changed_frames: Vec::new(),
             on_update_model_frames: Vec::new(),
             model_facts: HashMap::new(),
@@ -2315,7 +2319,11 @@ impl Model {
     /// (`0x77fcb0` → `0x77fce6`) or defers (`0x77fc60` → `0x77fc82`).
     pub(crate) fn set_region_hidden(&mut self, rh: RegionHandle, hidden: bool) {
         let was = self.region_draws(rh);
-        self.region_data.entry(rh).or_default().hidden = hidden;
+        // MONKEY (perf P4): a same-value write to a region that has its data borrows nothing
+        // mutably, so a texture hidden again every frame moves no change counter.
+        if self.region_data.get(&rh).map(|d| d.hidden) != Some(hidden) {
+            self.region_data.entry(rh).or_default().hidden = hidden;
+        }
         self.note_region_draw(rh, was);
     }
 

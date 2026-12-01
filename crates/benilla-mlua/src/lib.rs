@@ -1049,6 +1049,41 @@ impl Lua {
             .map_err(|e| self.error_from(e))
     }
 
+    /// MONKEY (perf P4): [`Lua::call_with_globals`] with each global's name already a Lua string
+    /// (made once by the caller, e.g. per UI update walk), so a call interns nothing; up to four
+    /// globals go through a stack buffer, so the common handler arities allocate nothing either.
+    /// The same VM call, set and restore order and results.
+    pub fn call_with_global_keys(
+        &self,
+        func: &Function,
+        globals: &[(&String, Value)],
+        handler: Option<&Function>,
+    ) -> Result<()> {
+        let f = self.unref(&func.0);
+        let h = handler.map(|h| self.unref(&h.0));
+        let key = |s: &String| {
+            self.unref(&s.0)
+                .as_str()
+                .expect("a string handle names a string")
+        };
+        const STACK: usize = 4;
+        let r = if !globals.is_empty() && globals.len() <= STACK {
+            let first = (key(globals[0].0), self.unwrap(&globals[0].1));
+            let mut buf = [first; STACK];
+            for (slot, (k, v)) in buf.iter_mut().zip(globals).skip(1) {
+                *slot = (key(k), self.unwrap(v));
+            }
+            self.vm().call_with_globals(f, &buf[..globals.len()], h)
+        } else {
+            let sets: Vec<(benilla_lua::value::StrRef, benilla_lua::Value)> = globals
+                .iter()
+                .map(|(k, v)| (key(k), self.unwrap(v)))
+                .collect();
+            self.vm().call_with_globals(f, &sets, h)
+        };
+        r.map_err(|e| self.error_from(e))
+    }
+
     /// A Lua error value as an `Error`: its text, as mlua reports a runtime error. A callback's
     /// panic resumes here, as mlua's `pop_error` resumes it.
     pub(crate) fn error_from(&self, e: benilla_lua::Value) -> Error {

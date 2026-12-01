@@ -77,6 +77,8 @@ mod dressup;
 mod duel;
 pub(crate) mod event;
 mod extract;
+/// MONKEY (perf P4)
+pub use extract::DrawKey;
 mod follow;
 pub(crate) mod font;
 mod font_block;

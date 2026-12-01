@@ -331,7 +331,12 @@ pub(super) fn update(lua: &Lua, h: FrameHandle) {
         let rect = model.frame_rects.get(&h).copied();
         let eps = SIZE_EPS;
         let units = model.layout_units();
-        let Some(s) = scroll_state(&mut model, h) else {
+        // MONKEY (perf P4): the seen size and the dirty latch are no draw state: noted untracked,
+        // so a shown scroll frame at rest moves no change counter.
+        let Some(s) = (match model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state) {
+            Some(KindState::Scroll(s)) => Some(s),
+            _ => None,
+        }) else {
             return;
         };
         see_size(s, rect, eps);

@@ -28,7 +28,8 @@ pub(in crate::script) fn update(lua: &Lua, h: FrameHandle, dt: f32) {
 /// Deviation: the promotion's IME legs (`0x77d417`–`0x77d431`) and the IME writer's `or 6`
 /// (`0x77acde`, in `0x77ac60`) are not modelled because benilla has no IME composition.
 pub(super) fn flush(lua: &Lua, h: FrameHandle) {
-    let Some((entry, owed, left)) = with_eb(lua, h, |eb| {
+    // MONKEY (perf P4): a read, so no mutable borrow (no change counted) for a box at rest.
+    let Some((entry, owed, left)) = with_eb_ref(lua, h, |eb| {
         (eb.dirty, eb.relayout_owed, !eb.caret_in_window())
     }) else {
         return;
@@ -184,7 +185,15 @@ fn blink(lua: &Lua, h: FrameHandle, dt: f32) {
     if !focused {
         return;
     }
-    with_eb(lua, h, |eb| {
+    // MONKEY (perf P4): the blink clock and the caret bit are drawn by the focused box's text UI,
+    // which the paint compares itself, not by the draw list: written untracked.
+    let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+    let Some(crate::widget::KindState::EditBox(eb)) =
+        model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state)
+    else {
+        return;
+    };
+    {
         if eb.blink_period != 0.0 && eb.caret_in_window() {
             eb.blink_accum += dt;
             if eb.blink_accum > eb.blink_period {
@@ -192,5 +201,14 @@ fn blink(lua: &Lua, h: FrameHandle, dt: f32) {
                 eb.blink_accum = 0.0;
             }
         }
-    });
+    }
+}
+
+/// MONKEY (perf P4): the box's state, read.
+fn with_eb_ref<T>(lua: &Lua, h: FrameHandle, f: impl FnOnce(&EditBoxState) -> T) -> Option<T> {
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    match model.arena.frame(h).map(|fr| &fr.kind_state) {
+        Some(crate::widget::KindState::EditBox(eb)) => Some(f(eb)),
+        _ => None,
+    }
 }

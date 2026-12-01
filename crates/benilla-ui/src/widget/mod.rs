@@ -58,6 +58,8 @@ struct Arena<T> {
     /// Bumped by every access that can change a value or the set: an equal count since a read
     /// means nothing changed in between.
     mutations: u64,
+    /// MONKEY (perf P4): the source line of the last bump, for `WOW_PERF_UI_DIRTY_LOG`.
+    last: Option<&'static std::panic::Location<'static>>,
 }
 
 impl<T> Arena<T> {
@@ -66,11 +68,19 @@ impl<T> Arena<T> {
             slots: Vec::new(),
             free: Vec::new(),
             mutations: 0,
+            last: None,
         }
     }
 
-    fn insert(&mut self, value: T) -> (u32, u32) {
+    #[track_caller]
+    fn bump(&mut self) {
         self.mutations = self.mutations.wrapping_add(1);
+        self.last = Some(std::panic::Location::caller());
+    }
+
+    #[track_caller]
+    fn insert(&mut self, value: T) -> (u32, u32) {
+        self.bump();
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.value = Some(value);
@@ -85,8 +95,9 @@ impl<T> Arena<T> {
         }
     }
 
+    #[track_caller]
     fn remove(&mut self, index: u32, generation: u32) -> Option<T> {
-        self.mutations = self.mutations.wrapping_add(1);
+        self.bump();
         let slot = self.slots.get_mut(index as usize)?;
         if slot.generation != generation {
             return None;
@@ -107,8 +118,15 @@ impl<T> Arena<T> {
         slot.value.as_ref()
     }
 
+    #[track_caller]
     fn get_mut(&mut self, index: u32, generation: u32) -> Option<&mut T> {
-        self.mutations = self.mutations.wrapping_add(1);
+        self.bump();
+        self.get_mut_untracked(index, generation)
+    }
+
+    /// MONKEY (perf P4): [`Self::get_mut`] without the bump, for writes to state no counter
+    /// reader reads ([`WidgetArena::frame_mut_untracked`]).
+    fn get_mut_untracked(&mut self, index: u32, generation: u32) -> Option<&mut T> {
         let slot = self.slots.get_mut(index as usize)?;
         if slot.generation != generation {
             return None;
@@ -123,8 +141,9 @@ impl<T> Arena<T> {
             .filter_map(|(i, s)| s.value.as_ref().map(|v| (i as u32, s.generation, v)))
     }
 
+    #[track_caller]
     fn iter_mut(&mut self) -> impl Iterator<Item = (u32, u32, &mut T)> + '_ {
-        self.mutations = self.mutations.wrapping_add(1);
+        self.bump();
         self.slots
             .iter_mut()
             .enumerate()
@@ -354,6 +373,12 @@ pub struct WidgetArena {
     link_log: Option<Vec<FrameHandle>>,
     /// The draw list's fingerprint cache ([`crate::order::traversal`]).
     pub(crate) order_cache: crate::order::OrderCache,
+    /// MONKEY (perf P4): bumped by every change to what places a frame in the update walk: a
+    /// link ([`Self::resequence_to_tail`], so every show, strata or level move of a visible frame
+    /// and every renumber), a hide, a strata or level write, a create and a destroy. An equal
+    /// count means every frame's (visible, strata, level, link stamp) and the frame set are as
+    /// last seen, so the walk's ordered list stands (the update walk's cache).
+    link_generation: u64,
     /// The live model panes, so the host's passes over them (the paint list, the implicit rects)
     /// skip the rest of the arena. Added at creation, as kinds never change; `destroy` removes its
     /// own.
@@ -412,6 +437,7 @@ impl WidgetArena {
             renumbers: 0,
             link_log: None,
             order_cache: Default::default(),
+            link_generation: 0,
             model_kinds: Vec::new(),
             walked_kinds: Vec::new(),
             tooltip_kinds: Vec::new(),
@@ -450,14 +476,31 @@ impl WidgetArena {
 
     /// Direct edits skip propagation: shown, strata, level, scale, alpha and parent go through
     /// the mutators.
+    #[track_caller]
     pub fn frame_mut(&mut self, h: FrameHandle) -> Option<&mut Frame> {
         self.frames.get_mut(h.index, h.generation)
+    }
+
+    /// MONKEY (perf P4): [`Self::frame_mut`] without counting a mutation, ONLY for engine writes
+    /// to state that neither the draw list ([`crate::script::UiScript::extract`]), the walk
+    /// placement nor the pick order reads: timers and latches (a caret's blink clock, a message
+    /// line's hold time, a scroll frame's seen size). A write that may change anything drawn calls
+    /// [`Self::note_frame_change`] after, or uses `frame_mut`.
+    pub(crate) fn frame_mut_untracked(&mut self, h: FrameHandle) -> Option<&mut Frame> {
+        self.frames.get_mut_untracked(h.index, h.generation)
+    }
+
+    /// MONKEY (perf P4): count a frame change made through [`Self::frame_mut_untracked`].
+    #[track_caller]
+    pub(crate) fn note_frame_change(&mut self) {
+        self.frames.bump();
     }
 
     pub fn region(&self, h: RegionHandle) -> Option<&Region> {
         self.regions.get(h.index, h.generation)
     }
 
+    #[track_caller]
     pub fn region_mut(&mut self, h: RegionHandle) -> Option<&mut Region> {
         self.regions.get_mut(h.index, h.generation)
     }
@@ -468,6 +511,21 @@ impl WidgetArena {
         self.frames.mutations
     }
 
+    /// MONKEY (perf P4): [`Self::frame_mutations`] for the regions.
+    pub(crate) fn region_mutations(&self) -> u64 {
+        self.regions.mutations
+    }
+
+    /// MONKEY (perf P4): the source lines of the last frame and region mutations.
+    pub(crate) fn last_mutators(
+        &self,
+    ) -> (
+        Option<&'static std::panic::Location<'static>>,
+        Option<&'static std::panic::Location<'static>>,
+    ) {
+        (self.frames.last, self.regions.last)
+    }
+
     /// Every live frame, in arena order, not draw order.
     pub fn iter_frames(&self) -> impl Iterator<Item = (FrameHandle, &Frame)> + '_ {
         self.frames
@@ -476,6 +534,7 @@ impl WidgetArena {
     }
 
     /// Every live frame, mutably, for [`Frame::kind_state`].
+    #[track_caller]
     pub fn iter_frames_mut(&mut self) -> impl Iterator<Item = (FrameHandle, &mut Frame)> + '_ {
         self.frames
             .iter_mut()
@@ -485,6 +544,7 @@ impl WidgetArena {
     /// Move `h` to its bucket's tail, as the client's level-list add does: show `0x76ae10` on
     /// becoming visible, and strata `0x76a470` or level `0x76a4f0` on a visible frame.
     pub(crate) fn resequence_to_tail(&mut self, h: FrameHandle) {
+        self.bump_link_generation();
         // The stamp is `INSERTION_BITS` wide in the packed `ZKey`: at the cap, renumber every
         // frame in its current order, which changes no draw order.
         if self.next_insertion >= (1 << crate::order::INSERTION_BITS) {
@@ -557,6 +617,16 @@ impl WidgetArena {
     /// Stop recording links.
     pub(crate) fn close_link_log(&mut self) {
         self.link_log = None;
+    }
+
+    /// MONKEY (perf P4): the walk-placement generation ([`Self::link_generation`]).
+    pub(crate) fn link_generation(&self) -> u64 {
+        self.link_generation
+    }
+
+    /// MONKEY (perf P4): note a change to a frame's walk placement.
+    pub(crate) fn bump_link_generation(&mut self) {
+        self.link_generation = self.link_generation.wrapping_add(1);
     }
 
     /// How many times the link stamps have been renumbered; stamps read under one count compare.
@@ -688,6 +758,7 @@ impl WidgetArena {
         let model_kind = kind.is_model();
         let visible = frame.effective_visible;
         let (strata, level) = (frame.strata, frame.level);
+        self.bump_link_generation();
         let (index, generation) = self.frames.insert(frame);
         let handle = FrameHandle { index, generation };
         if visible {
@@ -777,6 +848,7 @@ impl WidgetArena {
                 self.names.remove(&n);
             }
         }
+        self.bump_link_generation();
         self.frames.remove(h.index, h.generation);
     }
 

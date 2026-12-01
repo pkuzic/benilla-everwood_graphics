@@ -8,6 +8,89 @@ use crate::widget::FrameHandle;
 use super::clip::DrawClips;
 use super::{colorselect, layer_batch, slider, ExtractedQuad, QuadContent, TexCoords, UiScript};
 
+/// MONKEY (perf P4): [`UiScript::draw_key`]'s answer. Compared whole, the source lines aside.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawKey {
+    frames: u64,
+    regions: u64,
+    region_data: u64,
+    frame_rects: u64,
+    region_rects: u64,
+    kept_rects: u64,
+    simple_html: u64,
+    plates: u64,
+    bubbles: usize,
+    space: crate::layout::LayoutSpace,
+    screen: Rect,
+    aspect: Option<u32>,
+    mouseover: Option<FrameHandle>,
+    minimap: (u32, u32),
+    /// The last write's source line behind each counter, for the log; not compared.
+    by: [Option<&'static std::panic::Location<'static>>; 7],
+}
+
+impl PartialEq for DrawKey {
+    fn eq(&self, o: &DrawKey) -> bool {
+        self.frames == o.frames
+            && self.regions == o.regions
+            && self.region_data == o.region_data
+            && self.frame_rects == o.frame_rects
+            && self.region_rects == o.region_rects
+            && self.kept_rects == o.kept_rects
+            && self.simple_html == o.simple_html
+            && self.plates == o.plates
+            && self.bubbles == o.bubbles
+            && self.space == o.space
+            && self.screen == o.screen
+            && self.aspect == o.aspect
+            && self.mouseover == o.mouseover
+            && self.minimap == o.minimap
+    }
+}
+
+impl DrawKey {
+    /// What moved from `old` to `self`, each counter with the source line of its last write
+    /// (the paint's `WOW_PERF_UI_DIRTY_LOG=1`).
+    pub fn moved_since(&self, old: &DrawKey) -> String {
+        let at = |i: usize| {
+            self.by[i]
+                .map(|l| format!(" by {}:{}", l.file(), l.line()))
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        let counters = [
+            ("frames", self.frames, old.frames),
+            ("regions", self.regions, old.regions),
+            ("region_data", self.region_data, old.region_data),
+            ("frame_rects", self.frame_rects, old.frame_rects),
+            ("region_rects", self.region_rects, old.region_rects),
+            ("kept_rects", self.kept_rects, old.kept_rects),
+            ("simple_html", self.simple_html, old.simple_html),
+        ];
+        for (i, (name, new, was)) in counters.into_iter().enumerate() {
+            if new != was {
+                out.push(format!("{name}+{}{}", new.wrapping_sub(was), at(i)));
+            }
+        }
+        if self.plates != old.plates {
+            out.push("nameplates".into());
+        }
+        if self.bubbles != old.bubbles {
+            out.push("bubbles".into());
+        }
+        if self.space != old.space || self.screen != old.screen || self.aspect != old.aspect {
+            out.push("screen".into());
+        }
+        if self.mouseover != old.mouseover {
+            out.push("mouseover".into());
+        }
+        if self.minimap != old.minimap {
+            out.push("minimap zoom".into());
+        }
+        out.join(", ")
+    }
+}
+
 impl UiScript {
     /// Every live draw target, visible or not: each frame's slot then its regions, in arena order.
     /// Handles are generational, so a diff across a load names exactly what the load created.
@@ -54,6 +137,44 @@ impl UiScript {
             frame = f.parent;
         }
         None
+    }
+
+    /// MONKEY (perf P4): the draw key, every input [`Self::extract`] reads, as change counters
+    /// and small values: equal keys, read after one extract and before the next, mean the next
+    /// would return an equal list, so the paint may keep the last one without the walk. `None`
+    /// when the next extract must run whatever the key says: a texture file waits for its stamp
+    /// (the extract's flush stamps it) or a movie plays (its picture moves with no write).
+    pub fn draw_key(&self) -> Option<DrawKey> {
+        let model = self.model_ref();
+        if !model.texels.settled() || model.any_playback() {
+            return None;
+        }
+        let (frame_by, region_by) = model.arena.last_mutators();
+        Some(DrawKey {
+            frames: model.arena.frame_mutations(),
+            regions: model.arena.region_mutations(),
+            region_data: model.region_data.changes(),
+            frame_rects: model.frame_rects.changes(),
+            region_rects: model.region_rects.changes(),
+            kept_rects: model.region_kept_rects.changes(),
+            simple_html: model.simple_html.changes(),
+            plates: model.nameplates.paint_gen(),
+            bubbles: super::chat_bubble::bubble_count(&model),
+            space: model.layout_space(),
+            screen: model.screen,
+            aspect: model.aspect.map(f32::to_bits),
+            mouseover: model.mouseover,
+            minimap: (model.minimap.zoom, model.minimap.inside_zoom),
+            by: [
+                frame_by,
+                region_by,
+                model.region_data.last_change(),
+                model.frame_rects.last_change(),
+                model.region_rects.last_change(),
+                model.region_kept_rects.last_change(),
+                model.simple_html.last_change(),
+            ],
+        })
     }
 
     /// The render list in painter order, ascending by `ZKey`; call [`UiScript::resolve`] first.

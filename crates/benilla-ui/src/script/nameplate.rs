@@ -232,17 +232,34 @@ pub(crate) struct NamePlates {
     /// Bit `0x4` of `[0xc4da34]` (`0x605550`): the next sync refreshes the level and skull of each
     /// plate it keeps (`0x60875f` → `0x7cbb40`), then the latch clears (`0x48362e`).
     levels_due: bool,
+    /// MONKEY (perf P4): bumped by every change to what the draw list reads of the pool (the
+    /// pending paints, the lit fills, the plate set), for [`super::UiScript::draw_key`].
+    paint_gen: u64,
 }
 
 impl NamePlates {
+    /// MONKEY (perf P4): the pool's draw generation ([`Self::paint_gen`]).
+    pub(super) fn paint_gen(&self) -> u64 {
+        self.paint_gen
+    }
+
     /// The next UI update precedes the next batch build (`0x764340`, `0x764347`).
     pub(super) fn begin_update(&mut self) {
+        if !self.pending_paint.is_empty() {
+            self.paint_gen += 1;
+        }
         self.pending_paint.clear();
     }
 
     /// Whether `frame` is a plate, whose leave publishes the empty mouseover (`0x7cb8b0`).
     pub(crate) fn is_plate(&self, frame: FrameHandle) -> bool {
         self.by_frame.contains_key(&frame)
+    }
+
+    /// MONKEY (perf P4): how many plates the pool holds; plates are never removed, so an equal
+    /// count is an equal plate set.
+    pub(super) fn plate_count(&self) -> usize {
+        self.by_frame.len()
     }
 
     /// The plate frames, for the update walk to visit: each runs [`update`] ahead of its
@@ -943,6 +960,7 @@ fn sync(
             None => {
                 let frame = model.nameplates.plates[slot].frame;
                 if !model.nameplates.retired_in_batch.contains(&frame) {
+                    model.nameplates.paint_gen += 1;
                     model.nameplates.pending_paint.insert(frame);
                 }
                 Plate::bind(
@@ -1062,6 +1080,7 @@ impl Plate {
             .nameplates
             .by_frame
             .insert(frame, model.nameplates.plates.len());
+        model.nameplates.paint_gen += 1;
 
         Plate {
             frame,
@@ -1220,7 +1239,7 @@ impl Plate {
 
         // The lit boost is the frame's to set again ([`Self::frame`]).
         if let Some(fill) = fill {
-            model.nameplates.lit_fills.remove(&fill);
+            { model.nameplates.paint_gen += 1; model.nameplates.lit_fills.remove(&fill); }
         }
         Plate::colour(model, i, unit.bar_colour);
         Plate::level(model, i, unit);
@@ -1259,9 +1278,9 @@ impl Plate {
         if shown.lit != Some(state.lit) {
             if let Some(fill) = fill {
                 if state.lit {
-                    model.nameplates.lit_fills.insert(fill);
+                    { model.nameplates.paint_gen += 1; model.nameplates.lit_fills.insert(fill); }
                 } else {
-                    model.nameplates.lit_fills.remove(&fill);
+                    { model.nameplates.paint_gen += 1; model.nameplates.lit_fills.remove(&fill); }
                 }
             }
         }
@@ -1353,6 +1372,9 @@ impl Plate {
             return;
         }
         let frame = model.nameplates.plates[i].frame;
+        if model.nameplates.pending_paint.contains(&frame) {
+            model.nameplates.paint_gen += 1;
+        }
         if !model.nameplates.pending_paint.remove(&frame) {
             model.nameplates.retired_in_batch.insert(frame);
         }

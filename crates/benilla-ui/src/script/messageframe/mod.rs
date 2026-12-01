@@ -35,20 +35,45 @@ pub(super) fn update(model: &mut Model, h: FrameHandle, elapsed: f32) {
     let rows = UiScript::message_viewport_rows(model, h);
     let viewport = UiScript::message_viewport(model, h);
     let font_key = UiScript::message_font_key(model, h);
-    match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+    // MONKEY (perf P4): the hold clocks tick every frame, but the draw list reads only each
+    // line's shown bit, alpha and rows and the line count: written untracked, counted as a frame
+    // change only when those moved (or on a relayout), so an idle chat costs the paint no walk.
+    let mut drawn_moved = false;
+    match model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state) {
         Some(KindState::Message(mf)) => {
+            let before = lines_drawn_sig(&mf.lines);
             mf.trim_to_viewport(rows);
             mf.tick(elapsed);
+            drawn_moved = lines_drawn_sig(&mf.lines) != before;
         }
         Some(KindState::ScrollingMessage(smf)) => {
+            let before = lines_drawn_sig(&smf.lines);
             // A font change relayouts at the anchor (`0x788086`); the resize is the resolve's.
             if smf.laid_font.replace(font_key) != Some(font_key) {
                 smf.relayout(viewport);
+                drawn_moved = true;
             }
-            smf.tick(elapsed)
+            smf.tick(elapsed);
+            drawn_moved |= lines_drawn_sig(&smf.lines) != before;
         }
         _ => {}
     }
+    if drawn_moved {
+        model.arena.note_frame_change();
+    }
+}
+
+/// MONKEY (perf P4): the line count and every line's (shown, alpha, rows), mixed into one word;
+/// equal before and after a tick means the tick changed nothing the draw list reads.
+fn lines_drawn_sig(lines: &std::collections::VecDeque<MessageLine>) -> (usize, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for l in lines {
+        let word = u64::from(l.shown)
+            | (u64::from(l.alpha.to_bits()) << 1)
+            | (u64::from(l.rows) << 33);
+        h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+    }
+    (lines.len(), h)
 }
 
 /// `0x788310`'s size test (`0x788384`-`0x7883bd`): either dimension moved by the f32 `1e-5`

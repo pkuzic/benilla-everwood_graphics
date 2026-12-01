@@ -296,3 +296,170 @@ fn the_hover_re_pick_reads_the_rects_the_walk_moved() {
     assert_eq!(take_log(&s), "leaveA enterB");
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
+
+// ── MONKEY (perf P4): the cached walk against the old map walk ──────────────────────────────
+
+/// A churning scene: 24 frames over three strata and four levels, each `OnUpdate` logging itself
+/// and then, by a seeded LCG, hiding or showing another frame, moving one's level or strata,
+/// raising one, setting or clearing one's `OnUpdate`, or creating a new logging frame.
+const CHURN: &str = r#"
+    LOG = {}
+    SEED = 12345
+    local function rnd(n)
+        SEED = math.mod(SEED * 1103515 + 12345, 2147483647)
+        return math.mod(SEED, n) + 1
+    end
+    local strata = { "BACKGROUND", "MEDIUM", "HIGH" }
+    F = {}
+    local made = 0
+    local handler
+    local function make()
+        made = made + 1
+        local f = CreateFrame("Frame", "Churn" .. made)
+        f.tag = "f" .. made
+        f:SetScript("OnUpdate", handler)
+        table.insert(F, f)
+        return f
+    end
+    handler = function()
+        table.insert(LOG, this.tag)
+        local n = table.getn(F)
+        local other = F[rnd(n)]
+        local act = rnd(9)
+        if act == 1 then other:Hide()
+        elseif act == 2 then other:Show()
+        elseif act == 3 then other:SetFrameLevel(rnd(4) - 1)
+        elseif act == 4 then other:SetFrameStrata(strata[rnd(3)])
+        elseif act == 5 then other:SetScript("OnUpdate", nil)
+        elseif act == 6 then other:SetScript("OnUpdate", handler)
+        elseif act == 7 and made < 60 then make()
+        elseif act == 8 then other:Raise()
+        end
+    end
+    for i = 1, 24 do
+        local f = make()
+        f:SetFrameStrata(strata[math.mod(i, 3) + 1])
+        f:SetFrameLevel(math.mod(i, 4))
+    end
+"#;
+
+/// The churning scene's log over `ticks` ticks on one walk path.
+fn churn_log(legacy: bool, ticks: usize) -> Vec<String> {
+    crate::script::update_walk::pin_legacy_walk(Some(legacy));
+    let mut s = script();
+    s.run(CHURN).unwrap();
+    take_log(&s);
+    let mut out = Vec::new();
+    for _ in 0..ticks {
+        s.tick(0.016);
+        out.push(take_log(&s));
+    }
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+    crate::script::update_walk::pin_legacy_walk(None);
+    out
+}
+
+#[test]
+fn the_cached_walk_fires_in_exactly_the_old_walks_order() {
+    let old = churn_log(true, 40);
+    let new = churn_log(false, 40);
+    assert!(old.iter().any(|l| !l.is_empty()), "the scene fires");
+    for (i, (o, n)) in old.iter().zip(&new).enumerate() {
+        assert_eq!(o, n, "tick {i}");
+    }
+}
+
+#[test]
+fn every_scenario_here_runs_the_same_on_the_old_walk() {
+    // The mid-walk rules of the tests above, on the old path: same logs as the cached one.
+    let scene = r#"
+        Logged("SA", "a"):SetScript("OnUpdate", function()
+            table.insert(LOG, "a")
+            if not DONE then
+                DONE = 1
+                SB:Hide() SB:Show()
+                STip:Show() SSame:Show() SBack:Show()
+                SEarly:SetScript("OnUpdate", function() table.insert(LOG, "early") end)
+                SLate:SetScript("OnUpdate", function() table.insert(LOG, "late") end)
+                this:SetFrameLevel(3)
+            end
+        end)
+        Logged("SB", "b")
+        Logged("STip", "tip"):SetFrameStrata("TOOLTIP")
+        Logged("SSame", "same")
+        Logged("SBack", "back"):SetFrameStrata("BACKGROUND")
+        Logged("SMid", "mid"):SetFrameLevel(2)
+        STip:Hide() SSame:Hide() SBack:Hide()
+        CreateFrame("Frame", "SEarly"):SetFrameStrata("BACKGROUND")
+        CreateFrame("Frame", "SLate"):SetFrameStrata("HIGH")
+    "#;
+    let run = |legacy: bool| {
+        crate::script::update_walk::pin_legacy_walk(Some(legacy));
+        let mut s = script();
+        s.run(LOGGED).unwrap();
+        s.run(scene).unwrap();
+        take_log(&s);
+        let logs: Vec<String> = (0..3)
+            .map(|_| {
+                s.tick(0.016);
+                take_log(&s)
+            })
+            .collect();
+        crate::script::update_walk::pin_legacy_walk(None);
+        logs
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// "No change, no work": an idle tick reuses the list; each write that places a frame in the walk
+/// rebuilds it once.
+#[test]
+fn the_walk_list_is_rebuilt_only_when_a_placement_moves() {
+    crate::script::update_walk::pin_legacy_walk(Some(false));
+    let mut s = script();
+    s.run(LOGGED).unwrap();
+    s.run(
+        r#"
+        Logged("IdleA", "a")
+        Logged("IdleB", "b"):SetFrameLevel(2)
+        IdleC = CreateFrame("Frame", "IdleC")
+    "#,
+    )
+    .unwrap();
+    let counts = |s: &UiScript| {
+        let m = s.model_ref();
+        (m.walk_cache.rebuilds, m.walk_cache.reuses)
+    };
+    s.tick(0.016);
+    let (r0, _) = counts(&s);
+    for _ in 0..5 {
+        s.tick(0.016);
+    }
+    assert_eq!(counts(&s).0, r0, "idle ticks rebuild nothing");
+    // A same-value Hide / Show / level / strata write is no placement move.
+    s.run("IdleC:Hide() IdleC:Hide() IdleA:Show() IdleB:SetFrameLevel(2) IdleA:SetFrameStrata('MEDIUM')")
+        .unwrap();
+    s.tick(0.016);
+    let (r1, _) = counts(&s);
+    assert_eq!(r1, r0 + 1, "the first Hide moved IdleC out");
+    s.tick(0.016);
+    assert_eq!(counts(&s).0, r1);
+    for (i, write) in [
+        "IdleA:Hide()",
+        "IdleA:Show()",
+        "IdleB:SetFrameLevel(4)",
+        "IdleB:SetFrameStrata('HIGH')",
+        "IdleC:Show() IdleC:SetScript('OnUpdate', function() end)",
+        "IdleC:SetScript('OnUpdate', nil)",
+        "CreateFrame('Frame')",
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.run(write).unwrap();
+        s.tick(0.016);
+        assert_eq!(counts(&s).0, r1 + 1 + i as u64, "{write}");
+    }
+    assert_eq!(take_log(&s).is_empty(), false);
+    crate::script::update_walk::pin_legacy_walk(None);
+}

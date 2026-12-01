@@ -17,9 +17,19 @@ use crate::widget::{ButtonState, ChildWalk, FrameHandle, FrameKind};
 /// then dispatch the transition (`0x7757fb`/`0x7758bb`), which gates itself, so `Show()` on a
 /// frame already shown but not visible still runs.
 pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
-    match model_mut(lua).arena.frame_mut(h) {
-        Some(f) => f.shown = shown,
-        None => return,
+    // MONKEY (perf P4): written only when it moves, so a same-value call borrows no frame
+    // mutably and moves no change counter; the transitions below gate themselves as before.
+    {
+        let mut model = model_mut(lua);
+        match model.arena.frame(h).map(|f| f.shown) {
+            Some(was) if was != shown => {
+                if let Some(f) = model.arena.frame_mut(h) {
+                    f.shown = shown;
+                }
+            }
+            Some(_) => {}
+            None => return,
+        }
     }
     if shown {
         show(lua, h);
@@ -59,8 +69,11 @@ fn kind(lua: &Lua, h: FrameHandle) -> Option<FrameKind> {
 
 /// The shown bit alone (`[+0xd0]`), which an override writes before it re-dispatches.
 pub(super) fn set_shown_bit(lua: &Lua, h: FrameHandle, shown: bool) {
-    if let Some(f) = model_mut(lua).arena.frame_mut(h) {
-        f.shown = shown;
+    let mut model = model_mut(lua);
+    if model.arena.frame(h).is_some_and(|f| f.shown != shown) {
+        if let Some(f) = model.arena.frame_mut(h) {
+            f.shown = shown;
+        }
     }
 }
 

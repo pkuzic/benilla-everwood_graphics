@@ -185,6 +185,11 @@ impl Texels {
     }
 
     /// Stamp the files set since the last extract, in the order set: their first draw forces them.
+    /// MONKEY (perf P4): no file waits for its stamp, so a flush would change nothing.
+    pub(crate) fn settled(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     pub(crate) fn flush(&mut self) {
         for i in std::mem::take(&mut self.pending) {
             let e = &mut self.entries[i as usize];

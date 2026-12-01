@@ -196,6 +196,12 @@ impl Model {
         Some(playback.caption.is_some())
     }
 
+    /// MONKEY (perf P4): whether any frame holds a playback, whose picture the draw list reads
+    /// as it plays; the paint's draw key never skips then.
+    pub(crate) fn any_playback(&self) -> bool {
+        self.movies.frames.values().any(|s| s.playback.is_some())
+    }
+
     /// Frame `h` draws a movie picture: a movie plays there and has shown one.
     pub(crate) fn movie_drawn(&self, h: FrameHandle) -> bool {
         self.movies

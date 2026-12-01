@@ -137,6 +137,14 @@ pub(super) fn set_bar_path_model(
 /// texture's coordinates ([`StatusBarState::take_fill`]), replacing any the texture held, so an
 /// addon's `SetTexCoord` on the bar lasts until the next range, value, orientation or texture.
 pub(super) fn update(model: &mut Model, h: crate::widget::FrameHandle) {
+    // MONKEY (perf P4): a bar with no fill owed is not borrowed mutably (no change counted):
+    // `take_fill` would answer `None` and write nothing.
+    if !matches!(
+        model.arena.frame(h).map(|f| &f.kind_state),
+        Some(KindState::StatusBar(sb)) if sb.fill_owed()
+    ) {
+        return;
+    }
     let Some(KindState::StatusBar(sb)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state) else {
         return;
     };

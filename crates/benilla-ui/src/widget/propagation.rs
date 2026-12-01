@@ -57,6 +57,12 @@ impl WidgetArena {
     /// not consulted. Whether it transitioned. A character pane releases what `+0x318` holds
     /// ([`super::ModelState::release_on_hide`]) and keeps the subject it was built from.
     pub fn hide_step(&mut self, h: FrameHandle) -> bool {
+        // MONKEY (perf P4): a frame already hidden is not borrowed mutably, so a `Hide()` of a
+        // hidden frame (an addon's every-frame habit) moves no change counter.
+        if !self.frame(h).is_some_and(|f| f.effective_visible) {
+            return false;
+        }
+        self.bump_link_generation();
         match self.frame_mut(h) {
             Some(f) if f.effective_visible => {
                 f.effective_visible = false;
@@ -95,10 +101,17 @@ impl WidgetArena {
     /// handlers walks with [`Self::show_step`], [`Self::hide_step`] and [`Self::next_child`].
     pub fn set_shown(&mut self, h: FrameHandle, shown: bool) -> Vec<FrameHandle> {
         let mut changed = Vec::new();
-        if let Some(f) = self.frame_mut(h) {
-            f.shown = shown;
-            self.cascade_silent(h, shown, &mut changed);
+        // MONKEY (perf P4): the bit is written only when it moves (no mutable borrow, so no
+        // change counter, for a same-value call); the transition gates itself as before.
+        let Some(was) = self.frame(h).map(|f| f.shown) else {
+            return changed;
+        };
+        if was != shown {
+            if let Some(f) = self.frame_mut(h) {
+                f.shown = shown;
+            }
         }
+        self.cascade_silent(h, shown, &mut changed);
         changed
     }
 
@@ -123,6 +136,10 @@ impl WidgetArena {
     /// Force `h` and its whole subtree to `strata` (`0x76a470`), moving each visible frame to the
     /// tail of its new bucket.
     pub fn set_frame_strata(&mut self, h: FrameHandle, strata: Strata) {
+        // MONKEY (perf P4): a same-value call borrows nothing mutably (no change counted).
+        if self.frame(h).is_none_or(|f| f.strata == strata) {
+            return;
+        }
         let (visible, children) = match self.frame_mut(h) {
             Some(f) => {
                 if f.strata == strata {
@@ -133,6 +150,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.bump_link_generation();
         if visible {
             self.resequence_to_tail(h);
         }
@@ -146,6 +164,10 @@ impl WidgetArena {
     /// Set `h`'s level (`0x76a4f0`); with `propagate`, same-strata children shift by the same
     /// delta. A same-value call returns before relinking (`0x76a509`).
     pub fn set_frame_level(&mut self, h: FrameHandle, level: u16, propagate: bool) {
+        // MONKEY (perf P4): a same-value call borrows nothing mutably (no change counted).
+        if self.frame(h).is_none_or(|f| f.level == level) {
+            return;
+        }
         let (delta, strata, children) = match self.frame_mut(h) {
             Some(f) => {
                 if f.level == level {
@@ -157,6 +179,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.bump_link_generation();
         // Only a visible frame relinks (`0x76a541`); a hidden one is in no bucket.
         if self.frame(h).is_some_and(|f| f.effective_visible) {
             self.resequence_to_tail(h);
@@ -290,10 +313,11 @@ impl WidgetArena {
     /// ancestor's next. A frame whose byte is already `alpha` ends the walk there, its subtree
     /// untouched (`0x76a69a`), at every level.
     pub fn set_alpha(&mut self, h: FrameHandle, alpha: u8) {
-        let Some(f) = self.frame_mut(h) else { return };
-        if f.alpha == alpha {
+        // MONKEY (perf P4): a same-value write borrows nothing mutably (no change counted).
+        if self.frame(h).is_none_or(|f| f.alpha == alpha) {
             return;
         }
+        let Some(f) = self.frame_mut(h) else { return };
         f.alpha = alpha;
         let children = self.frame(h).expect("just wrote it").children.clone();
         for c in children {

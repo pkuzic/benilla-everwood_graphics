@@ -32,6 +32,58 @@ fn ui_diff_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("WOW_UI_DIFF").is_some())
 }
 
+/// MONKEY (perf P4): the draw-key skip ([`benilla_ui::script::UiScript::draw_key`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiDirty {
+    /// `WOW_PERF_UI_DIRTY=0`: the old path, the walk and the compare every frame.
+    Off,
+    /// The default: an unchanged key and unchanged gate inputs skip the walk.
+    On,
+    /// `WOW_PERF_UI_DIRTY=check`: walk anyway and report any frame the key would have skipped
+    /// wrongly (`[ui-dirty] STALE`), then paint the fresh list.
+    Check,
+}
+
+fn ui_dirty_mode() -> UiDirty {
+    static MODE: std::sync::OnceLock<UiDirty> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("WOW_PERF_UI_DIRTY").as_deref().map(str::trim) {
+        Ok("0") => UiDirty::Off,
+        Ok("check") | Ok("CHECK") => UiDirty::Check,
+        _ => UiDirty::On,
+    })
+}
+
+/// `WOW_PERF_UI_DIRTY_LOG=1`: once a second, how many frames skipped the walk and what moved the
+/// key on the last one that did not, each counter with its last writer's source line.
+fn ui_dirty_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_PERF_UI_DIRTY_LOG").as_deref() == Ok("1"))
+}
+
+/// The log's tally between lines: (frames, skipped, last miss, when the window opened).
+static DIRTY_TALLY: std::sync::Mutex<Option<(u32, u32, String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn dirty_tally(skipped: bool, reason: impl FnOnce() -> String) {
+    let Ok(mut t) = DIRTY_TALLY.lock() else {
+        return;
+    };
+    let t = t.get_or_insert_with(|| (0, 0, String::new(), std::time::Instant::now()));
+    t.0 += 1;
+    if skipped {
+        t.1 += 1;
+    } else {
+        t.2 = reason();
+    }
+    if t.3.elapsed().as_secs_f32() >= 1.0 {
+        eprintln!(
+            "[ui-dirty] {}/{} frames skipped the walk; last miss: {}",
+            t.1, t.0, t.2
+        );
+        *t = (0, 0, String::new(), std::time::Instant::now());
+    }
+}
+
 /// `WOW_UI_SPLICE_VERIFY=1`: also run the full conversion on each spliced frame, and compare.
 fn splice_verify_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -239,6 +291,9 @@ pub(super) struct GateInputs {
     spans: Vec<u32>,
     /// The stitch's ping-pong buffer: last frame's emptied allocation.
     held: Vec<UiQuad>,
+    /// MONKEY (perf P4): the draw key read right after the extract that `extracted` holds;
+    /// `None` when that list is not this frame's to reuse.
+    draw_key: Option<benilla_ui::script::DrawKey>,
 }
 
 /// How this frame's entry list lines up with last frame's.
@@ -773,20 +828,98 @@ pub(super) fn paint_script(
         // and the blink phase (0.5 s, `0x77a790`).
         let text_ui = script.focused_editbox_text_ui();
         let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
-        let extracted = script.extract();
-        let us_exm = lap();
-        let n_extracted = extracted.len();
         // ── The extract gate ──────────────────────────────────────────────────────
         // Equal inputs skip the conversion; the quads, minimap slot and link spans stay as they
         // are.
         let dims = (w.to_bits(), h.to_bits(), s.to_bits(), dpi.to_bits());
-        let settled = capture.is_none()
+        let inputs_same = capture.is_none()
             && prev.dims == Some(dims)
             && prev.generation == generation
             && text_ui == prev.text_ui
-            && booths.images.0 == prev.portraits
-            && extracted == prev.extracted;
+            && booths.images.0 == prev.portraits;
+        // MONKEY (perf P4): the draw key. Unchanged since the extract `prev.extracted` holds, with
+        // the other inputs unchanged too, the extract would return that list again: keep it and
+        // skip the walk ([`UiDirty`]).
+        let dirty_mode = ui_dirty_mode();
+        let key_before = (dirty_mode != UiDirty::Off)
+            .then(|| script.draw_key())
+            .flatten();
+        let key_still = inputs_same && key_before.is_some() && key_before == prev.draw_key;
+        let extracted = if key_still && dirty_mode == UiDirty::On {
+            None
+        } else {
+            Some(script.extract())
+        };
+        let us_exm = lap();
+        if dirty_mode != UiDirty::Off && ui_dirty_log_enabled() {
+            dirty_tally(extracted.is_none(), || match (&key_before, &prev.draw_key) {
+                _ if !inputs_same => "gate inputs (window, glyphs, editbox, portraits)".into(),
+                (None, _) => "no key (a texture stamp owed or a movie plays)".into(),
+                (_, None) => "no held key (the last frame held none)".into(),
+                (Some(now), Some(was)) if now != was => now.moved_since(was),
+                _ => "check mode".into(),
+            });
+        }
+        let Some(extracted) = extracted else {
+            // The key skip: the settled branch below, without the walk or the compare.
+            drop(extract_span);
+            if cost_on {
+                let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                *ui_cost = super::UiFrameCost {
+                    measured: ui_cost.measured,
+                    measured_texts: std::mem::take(&mut ui_cost.measured_texts),
+                    tick: us_tick,
+                    resolve: us_resolve,
+                    measure: us_measure,
+                    extract: us_exm,
+                    convert: 0,
+                    diff: 0,
+                    quads: quads.quads.len(),
+                    solves,
+                    derives: script.layout_derivations() - derives_before.unwrap_or(0),
+                    skipped: true,
+                    spliced: 0,
+                    dropped: 0,
+                };
+            }
+            if printing {
+                let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                eprintln!(
+                    "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
+                     exm={us_exm} exa=0 diff=0 eq={} quads={} \
+                     solves={solves} changed=0 skip=1 keyskip=1",
+                    prev.extracted.len(),
+                    quads.quads.len()
+                );
+            }
+            return;
+        };
+        // The key this list was walked under; held only where `prev.extracted` ends up equal to
+        // this list.
+        let key_after = if dirty_mode == UiDirty::Off {
+            None
+        } else {
+            script.draw_key()
+        };
+        prev.draw_key = None;
+        let n_extracted = extracted.len();
+        let settled = inputs_same && extracted == prev.extracted;
+        if dirty_mode == UiDirty::Check && key_still && !settled {
+            let at = extracted
+                .iter()
+                .zip(&prev.extracted)
+                .position(|(a, b)| a != b)
+                .unwrap_or(extracted.len().min(prev.extracted.len()));
+            eprintln!(
+                "[ui-dirty] STALE: the draw key held but the list changed (len {} -> {}, first \
+                 difference at {at}: {:?}); a write missed its counter",
+                prev.extracted.len(),
+                extracted.len(),
+                extracted.get(at).map(|q| q.target),
+            );
+        }
         if settled {
+            prev.draw_key = key_after;
             drop(extract_span);
             let us_cmp = lap();
             if cost_on {
@@ -994,6 +1127,7 @@ pub(super) fn paint_script(
                 quads.dirty = true;
             }
             prev.extracted = extracted;
+            prev.draw_key = key_after;
             if splice_verify_enabled() {
                 verify_splice(
                     prev,
@@ -1052,6 +1186,7 @@ pub(super) fn paint_script(
         prev.text_ui = text_ui.clone();
         prev.portraits = booths.images.0.clone();
         prev.extracted = extracted.clone();
+        prev.draw_key = key_after;
         // Cleared only on the full-conversion path: a settled frame's maps are still true, and
         // clearing them would put the character panes' cameras to sleep.
         booths.panes.0.clear();

@@ -35,6 +35,70 @@ pub(super) fn fire_update_handler(lua: &Lua, id: u32, elapsed: f32) -> mlua::Res
     fire(lua, id, "OnUpdate", vec![Value::Number(f64::from(elapsed))])
 }
 
+/// MONKEY (perf P4): what every `OnUpdate` fire of one update walk looks up, looked up once per
+/// walk: the scripts and wrappers registry tables (installed once per VM, never replaced), the
+/// error function, and the `"OnUpdate"`, `"this"` and `"arg1"` strings, so a fire interns
+/// nothing and allocates nothing ([`fire_update_with`]).
+pub(super) struct UpdateFire {
+    scripts: Table,
+    wrappers: Table,
+    on_update: Value,
+    this: mlua::String,
+    arg1: mlua::String,
+    handler: Option<Function>,
+}
+
+impl UpdateFire {
+    pub(super) fn new(lua: &Lua) -> mlua::Result<UpdateFire> {
+        Ok(UpdateFire {
+            scripts: lua.named_registry_value(REG_SCRIPTS)?,
+            wrappers: lua.named_registry_value(super::REG_WRAPPERS)?,
+            on_update: Value::String(lua.create_string("OnUpdate")?),
+            this: lua.create_string("this")?,
+            arg1: lua.create_string("arg1")?,
+            handler: super::stdlib::error_function(lua),
+        })
+    }
+}
+
+/// [`fire_update_handler`] through a walk's [`UpdateFire`]: the same lookups in the same order
+/// (the handler read when its turn comes, a held host deferring it as [`fire`] does), the same
+/// globals set and restored and the same protected call, without the per-fire registry reads,
+/// string interning and `Vec`s.
+pub(super) fn fire_update_with(
+    lua: &Lua,
+    ctx: &UpdateFire,
+    id: u32,
+    elapsed: f32,
+) -> mlua::Result<()> {
+    let func: Function = match ctx.scripts.get::<Value>(id)? {
+        Value::Table(per) => match per.get::<Value>(ctx.on_update.clone())? {
+            Value::Function(f) => f,
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let arg = Value::Number(f64::from(elapsed));
+    if super::host::holding(lua) {
+        let script = "OnUpdate".to_string();
+        let extra = vec![arg];
+        super::calls::hold(lua, super::calls::Held::Handler { id, script, extra });
+        return Ok(());
+    }
+    let wrapper = match ctx.wrappers.get::<Value>(id)? {
+        Value::Table(t) => t,
+        _ => frame_wrapper(lua, id)?,
+    };
+    let _fire =
+        super::handler_prof::armed().then(|| super::handler_prof::Fire::open(lua, id, "OnUpdate"));
+    let globals = [(&ctx.this, Value::Table(wrapper)), (&ctx.arg1, arg)];
+    super::origin::within(super::origin::Origin::Script, || {
+        super::stdlib::with_capture(|| {
+            lua.call_with_global_keys(&func, &globals, ctx.handler.as_ref())
+        })
+    })
+}
+
 /// Fire a handler that carries no `event` name (`OnEnter`, `OnClick`, `OnValueChanged`, ...), with
 /// `extra` as its `arg1..argN`; a no-op when the frame has no such script.
 pub(super) fn fire_widget_handler(
