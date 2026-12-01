@@ -26,8 +26,107 @@ pub struct ParkedMesh(pub Handle<Mesh>);
 #[derive(Component, Default)]
 pub struct HiddenFrames(pub u16);
 
+/// MONKEY (farres, perf step 3 A2): the event-driven parker's queue. A part whose propagated
+/// verdict turns hidden is stamped with [`HiddenSince`] and queued for the frame it may park; the
+/// per-frame cost is the parts whose verdict changed plus the due queue entries, not every
+/// resident `ModelPart` (the old sweep fetched five components of each, every frame).
+#[derive(Resource, Default)]
+pub struct ParkQueue {
+    /// Frames this system has run; the clock the deadlines use.
+    frame: u32,
+    /// `(part, hide stamp)` in stamp order (stamps only grow, so a deque stays sorted).
+    due: std::collections::VecDeque<(Entity, u32)>,
+}
+
+impl ParkQueue {
+    /// Queued entries (tests and the census).
+    pub fn len(&self) -> usize {
+        self.due.len()
+    }
+}
+
+/// The frame (of [`ParkQueue`]'s clock) the part's verdict last turned hidden. Kept, never removed,
+/// so a toggling part costs no archetype move after its first hide; a queue entry whose stamp no
+/// longer matches is stale and dropped.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HiddenSince(pub u32);
+
+/// `WOW_PERF_PARK_EVENTS=0` restores [`park_hidden_parts`]'s per-frame sweep.
+pub(super) fn events_enabled() -> bool {
+    crate::perf_switch::enabled("WOW_PERF_PARK_EVENTS")
+}
+
+/// The event-driven parker: same verdicts as [`park_hidden_parts`] (a part hidden for
+/// [`PARK_AFTER_FRAMES`] consecutive runs parks; a shown part unparks on the run it is seen shown).
+#[allow(clippy::type_complexity)]
+pub(super) fn park_hidden_parts_events(
+    mut commands: Commands,
+    mut queue: ResMut<ParkQueue>,
+    changed: Query<
+        (
+            Entity,
+            &InheritedVisibility,
+            Option<&ParkedMesh>,
+            Option<&HiddenSince>,
+        ),
+        (
+            With<ModelPart>,
+            Without<bevy::camera::visibility::RenderLayers>,
+            Changed<InheritedVisibility>,
+        ),
+    >,
+    due: Query<
+        (&InheritedVisibility, &HiddenSince, Option<&Mesh3d>),
+        (
+            With<ModelPart>,
+            Without<bevy::camera::visibility::RenderLayers>,
+            Without<ParkedMesh>,
+        ),
+    >,
+) {
+    queue.frame = queue.frame.wrapping_add(1);
+    let now = queue.frame;
+    for (entity, inherited, parked, since) in &changed {
+        if inherited.get() {
+            if let Some(parked) = parked {
+                commands
+                    .entity(entity)
+                    .insert(Mesh3d(parked.0.clone()))
+                    .remove::<ParkedMesh>()
+                    .queue(dedup_visibility_class);
+            }
+            continue;
+        }
+        if since.is_some_and(|s| s.0 == now) {
+            continue;
+        }
+        commands.entity(entity).insert(HiddenSince(now));
+        queue.due.push_back((entity, now));
+    }
+    // The old sweep counted the first hidden run as 1 and parked on run PARK_AFTER_FRAMES: a part
+    // stamped on run `s` parks on run `s + PARK_AFTER_FRAMES - 1`.
+    while let Some(&(entity, stamp)) = queue.due.front() {
+        if now.wrapping_sub(stamp) < u32::from(PARK_AFTER_FRAMES) - 1 {
+            break;
+        }
+        queue.due.pop_front();
+        let Ok((inherited, since, mesh)) = due.get(entity) else {
+            continue; // despawned, already parked, or moved onto a render layer
+        };
+        if since.0 != stamp || inherited.get() {
+            continue; // shown (and maybe hidden again: a newer entry owns it) since the stamp
+        }
+        if let Some(mesh) = mesh {
+            commands
+                .entity(entity)
+                .insert(ParkedMesh(mesh.0.clone()))
+                .remove::<Mesh3d>();
+        }
+    }
+}
+
 /// Counts hidden frames, parks the long-hidden and unparks the shown, by last `PostUpdate`'s
-/// propagated `InheritedVisibility`.
+/// propagated `InheritedVisibility`. The pre-farres sweep, kept behind `WOW_PERF_PARK_EVENTS=0`.
 #[allow(clippy::type_complexity)]
 pub(super) fn park_hidden_parts(
     mut commands: Commands,
@@ -174,6 +273,97 @@ mod tests {
             1,
             "the re-added Mesh3d's hook pushed a second class entry — the part draws twice"
         );
+    }
+
+    /// One event-parker system kept across runs, as the schedule keeps it (a fresh system would
+    /// see every part as changed).
+    struct Events(Box<dyn System<In = (), Out = ()>>);
+
+    impl Events {
+        fn new(w: &mut World) -> Self {
+            if !w.contains_resource::<ParkQueue>() {
+                w.init_resource::<ParkQueue>();
+            }
+            let mut sys = IntoSystem::into_system(park_hidden_parts_events);
+            sys.initialize(w);
+            Self(Box::new(sys))
+        }
+        fn run(&mut self, w: &mut World, n: usize) {
+            for _ in 0..n {
+                self.0.run((), w).unwrap();
+                self.0.apply_deferred(w);
+            }
+        }
+    }
+
+    /// Runs both parkers over the same visibility script and asserts they park on the same runs.
+    #[test]
+    fn the_event_parker_matches_the_sweep_run_for_run() {
+        // hidden 40, shown 3, hidden 12, shown 1, hidden 35
+        let script: Vec<bool> = std::iter::repeat_n(false, 40)
+            .chain(std::iter::repeat_n(true, 3))
+            .chain(std::iter::repeat_n(false, 12))
+            .chain(std::iter::repeat_n(true, 1))
+            .chain(std::iter::repeat_n(false, 35))
+            .collect();
+        let (mut a, ea) = world();
+        let (mut b, eb) = world();
+        b.init_resource::<ParkQueue>();
+        let mut sa = IntoSystem::into_system(park_hidden_parts);
+        sa.initialize(&mut a);
+        let mut sb = IntoSystem::into_system(park_hidden_parts_events);
+        sb.initialize(&mut b);
+        for (i, &shown) in script.iter().enumerate() {
+            let v = if shown {
+                InheritedVisibility::VISIBLE
+            } else {
+                InheritedVisibility::HIDDEN
+            };
+            // Only write on a change, as Bevy's propagation does.
+            if a.entity(ea).get::<InheritedVisibility>().unwrap().get() != shown {
+                a.entity_mut(ea).insert(v);
+                b.entity_mut(eb).insert(v);
+            }
+            sa.run((), &mut a).unwrap();
+            sa.apply_deferred(&mut a);
+            sb.run((), &mut b).unwrap();
+            sb.apply_deferred(&mut b);
+            assert_eq!(
+                a.entity(ea).contains::<Mesh3d>(),
+                b.entity(eb).contains::<Mesh3d>(),
+                "run {i}: sweep and event parker disagree"
+            );
+        }
+        assert!(!b.entity(eb).contains::<Mesh3d>(), "parked at the end");
+        assert!(
+            b.resource::<ParkQueue>().len() <= 1,
+            "stale entries drained"
+        );
+    }
+
+    #[test]
+    fn the_event_parker_parks_and_unparks() {
+        let (mut w, e) = world();
+        let mut ev = Events::new(&mut w);
+        ev.run(&mut w, PARK_AFTER_FRAMES as usize - 1);
+        assert!(w.entity(e).contains::<Mesh3d>(), "not yet");
+        ev.run(&mut w, 1);
+        assert!(!w.entity(e).contains::<Mesh3d>(), "parked");
+        w.entity_mut(e).insert(InheritedVisibility::VISIBLE);
+        ev.run(&mut w, 1);
+        assert!(w.entity(e).contains::<Mesh3d>(), "unparked");
+        assert!(!w.entity(e).contains::<ParkedMesh>());
+        assert_eq!(w.resource::<ParkQueue>().len(), 0);
+    }
+
+    #[test]
+    fn the_event_parker_skips_a_despawned_part() {
+        let (mut w, e) = world();
+        let mut ev = Events::new(&mut w);
+        ev.run(&mut w, 1);
+        w.despawn(e);
+        ev.run(&mut w, PARK_AFTER_FRAMES as usize);
+        assert_eq!(w.resource::<ParkQueue>().len(), 0);
     }
 
     #[test]

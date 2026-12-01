@@ -1143,7 +1143,13 @@ pub fn plugin(app: &mut App) {
     );
     // A long-hidden streamed part puts its `Mesh3d` down, on last frame's propagated verdict.
     if park::enabled() {
-        app.add_systems(Update, park::park_hidden_parts.after(ModelVisSet));
+        // MONKEY (farres, perf step 3 A2): only parts whose verdict changed, plus a due queue.
+        if park::events_enabled() {
+            app.init_resource::<park::ParkQueue>()
+                .add_systems(Update, park::park_hidden_parts_events.after(ModelVisSet));
+        } else {
+            app.add_systems(Update, park::park_hidden_parts.after(ModelVisSet));
+        }
     }
 }
 
