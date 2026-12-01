@@ -24,10 +24,11 @@ use bevy::render::{RenderApp, RenderStartup};
 struct WaterView;
 
 #[derive(Resource, Clone, ExtractResource)]
-struct DepthSource {
+pub(super) struct DepthSource {
     image: Handle<Image>,
     colour: Handle<Image>,
-    active: bool,
+    /// Enhanced water is in this frame's view (its copies run); also `far_side`'s switch.
+    pub(super) active: bool,
 }
 
 /// `WOW_WATER=0|1|2` overrides settings for this run, read once at plugin startup.
@@ -38,9 +39,69 @@ struct WaterOverride(Option<u8>);
 
 impl Plugin for WaterDepthPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WaterQuality>()
+        app.init_resource::<benilla_assets::WaterTuneFile>()
+            .init_resource::<WaterQuality>()
             .init_resource::<WaterDepthImage>()
-            .init_resource::<WaterColourImage>();
+            .init_resource::<WaterColourImage>()
+            // MONKEY (forever water): the live FFT wave layers (`liquid/fft.rs`), advanced inside
+            // `update_water_depth` (no new main-world system: see WATER.md "Classic traps").
+            .init_resource::<benilla_assets::WaterFftImage>()
+            .init_resource::<super::fft::WaterFftState>();
+        let fft_image = app.world().resource::<benilla_assets::WaterFftImage>().0.clone();
+        app.insert_resource(super::fft::WaterFftUpload {
+            image: fft_image,
+            bytes: Default::default(),
+            generation: 0,
+        })
+        .add_plugins(ExtractResourcePlugin::<super::fft::WaterFftUpload>::default());
+        // MONKEY (water W2): the GPU FFT's order (`fft_gpu`), N by the water quality.
+        let fft_shader = app
+            .world_mut()
+            .resource_mut::<Assets<Shader>>()
+            .add(Shader::from_wgsl(
+                super::fft_gpu::shader_source(),
+                "water_fft.wgsl",
+            ));
+        let fft_image = app.world().resource::<benilla_assets::WaterFftImage>().0.clone();
+        app.insert_resource(super::fft_gpu::WaterFftGpu {
+            image: fft_image,
+            n: 0,
+            steps: Default::default(),
+            generation: 0,
+            shader: fft_shader,
+            wind: super::fft::WaveWind::CALM, // MONKEY (wind 2)
+        })
+        .add_plugins(ExtractResourcePlugin::<super::fft_gpu::WaterFftGpu>::default());
+        // MONKEY (water W4-B): the per-tile depth / shore maps, baked in `update_water_depth`.
+        app.init_resource::<benilla_assets::WaterShoreImage>()
+            .init_resource::<super::shore::ShoreState>();
+        let shore_image = app.world().resource::<benilla_assets::WaterShoreImage>().0.clone();
+        app.insert_resource(super::shore::WaterShoreUpload {
+            image: shore_image,
+            layers: Default::default(),
+        })
+        .add_plugins(ExtractResourcePlugin::<super::shore::WaterShoreUpload>::default());
+        // MONKEY (water W4-C): the surface-wake field, stepped from `update_water_depth`.
+        app.init_resource::<benilla_assets::WaterWakeImage>()
+            .init_resource::<super::wake::WaterWakeSources>()
+            .init_resource::<super::wake::WakeState>();
+        let wake_shader = app
+            .world_mut()
+            .resource_mut::<Assets<Shader>>()
+            .add(Shader::from_wgsl(
+                super::wake::shader_source(),
+                "water_wake.wgsl",
+            ));
+        let wake_image = app.world().resource::<benilla_assets::WaterWakeImage>().0.clone();
+        app.insert_resource(super::wake::WaterWakeGpu {
+            image: wake_image,
+            shader: wake_shader,
+            steps: Default::default(),
+            segs: Default::default(),
+            constants: [1.0, 1.0, 0.0],
+            generation: 0,
+        })
+        .add_plugins(ExtractResourcePlugin::<super::wake::WaterWakeGpu>::default());
         let value = std::env::var("WOW_WATER")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
@@ -72,9 +133,26 @@ impl Plugin for WaterDepthPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        // MONKEY (water W2): far-side translucent units drawn after Enhanced water, composited.
+        super::far_side::register_render(render_app);
         render_app
             .insert_resource(DepthShader(shader))
             .add_systems(RenderStartup, init_pipeline)
+            // MONKEY (forever water): write a new FFT generation into its fixed texture.
+            .add_systems(
+                bevy::render::Render,
+                (
+                    super::fft::upload_water_fft,
+                    // MONKEY (water W2): the compute path, when the image is shaped for it.
+                    super::fft_gpu::run_water_fft_gpu,
+                    // MONKEY (water W4-B): changed depth / shore layers into their fixed texture.
+                    super::shore::upload_water_shore,
+                    // MONKEY (water W4-C): the surface-wake steps.
+                    super::wake::run_water_wake_gpu,
+                )
+                    .chain()
+                    .in_set(bevy::render::RenderSystems::PrepareResources),
+            )
             .add_render_graph_node::<ViewNodeRunner<DepthNode>>(Core3d, WaterDepthLabel)
             // static_gx precedes MainOpaquePass; this sees BOTH solid-geometry paths.
             .add_render_graph_edges(
@@ -101,12 +179,55 @@ fn update_water_depth(
     mut quality: ResMut<WaterQuality>,
     override_value: Res<WaterOverride>,
     light: Res<crate::lighting::WowLighting>,
+    // MONKEY (forever water): the FFT wave layers ride this system (one system, see WATER.md).
+    (mut fft, mut fft_upload, time): (
+        ResMut<super::fft::WaterFftState>,
+        ResMut<super::fft::WaterFftUpload>,
+        Res<Time>,
+    ),
+    // MONKEY (water W2): the GPU FFT (`fft_gpu`): the adapter's support and the order out.
+    (adapter, device, mut fft_gpu, fft_image, mut liquid_dirty): (
+        Option<Res<bevy::render::renderer::RenderAdapter>>,
+        Option<Res<bevy::render::renderer::RenderDevice>>,
+        ResMut<super::fft_gpu::WaterFftGpu>,
+        Res<benilla_assets::WaterFftImage>,
+        Local<bool>,
+    ),
+    // MONKEY (water W3): the live tune file (`WOW_WATER_TUNE`); unset = compiled defaults.
+    mut tune_file: ResMut<benilla_assets::WaterTuneFile>,
+    // MONKEY (wind 2): the shared wind field: the waves' height, chop and heading follow it.
+    // MONKEY (water W5): with the sea state's own eased ratio (waves build slower than the wind).
+    (wind, mut sea_state): (Option<Res<crate::wind::WindField>>, Local<Option<f32>>),
+    // MONKEY (water W4-B): the per-tile depth / shore field (`shore`), tracked and baked here.
+    (mut shore, mut shore_upload, shore_sources): (
+        ResMut<super::shore::ShoreState>,
+        ResMut<super::shore::WaterShoreUpload>,
+        Query<(Entity, &super::shore::ShoreTileSource)>,
+    ),
+    // MONKEY (water W4-C): the surface-wake field (`wake`): its clock, order, sources, the eye.
+    (mut wake_state, mut wake_gpu, mut wake_sources, wake_eye): (
+        ResMut<super::wake::WakeState>,
+        ResMut<super::wake::WaterWakeGpu>,
+        ResMut<super::wake::WaterWakeSources>,
+        Query<&GlobalTransform, With<crate::view::WorldCamera>>,
+    ),
 ) {
+    tune_file.poll();
+    let tune = tune_file.tune;
     if let Some(value) = override_value.0 {
         if quality.0 != value {
             quality.0 = value;
         }
     }
+    // MONKEY (water W4-B): track the streamed tiles and bake the wet ones' depth / shore maps
+    // (Classic only tracks).
+    super::shore::maintain(
+        &mut shore,
+        &mut shore_upload,
+        shore_sources.iter().map(|(e, s)| (e, s.0.clone())),
+        quality.0,
+        crate::dev_state::deterministic_run(),
+    );
     // The dome's resolved, byte-quantized sky rows, converted to linear RGB.
     let linear = |row: [f32; 3]| {
         let c = benilla_assets::quant255(row).map(|v| {
@@ -133,6 +254,12 @@ fn update_water_depth(
             let water = &m.extension.water;
             water.lane.z < 0.5
                 && (water.mode.x != tier
+                    || water.tune_a != tune.a
+                    || water.tune_b != tune.b
+                    || water.tune_c != tune.c
+                    || water.tune_d != tune.d
+                    || water.tune_e != tune.e
+                    || water.tune_f != tune.f
                     || (quality.0 > 0
                         && (water.sky_zenith != zenith
                             || water.sky_horizon != horizon
@@ -146,6 +273,12 @@ fn update_water_depth(
         water.sky_zenith = zenith;
         water.sky_horizon = horizon;
         water.celestial = celestial;
+        water.tune_a = tune.a;
+        water.tune_b = tune.b;
+        water.tune_c = tune.c;
+        water.tune_d = tune.d;
+        water.tune_e = tune.e;
+        water.tune_f = tune.f; // MONKEY (water W5)
     }
     source.active = false;
     for (entity, camera, mut camera3d, visible) in &mut cameras {
@@ -188,6 +321,93 @@ fn update_water_depth(
                     }
                 }
             }
+        }
+    }
+    // MONKEY (water W4-C): step the surface-wake field while enhanced water is in view.
+    {
+        let supported = adapter
+            .as_ref()
+            .is_some_and(|a| super::wake::wake_supported(a));
+        let frozen = crate::dev_state::deterministic_run() && !super::fft_gpu::live_override();
+        if super::wake::update(
+            &mut wake_state,
+            &mut wake_gpu,
+            &mut wake_sources,
+            &mut images,
+            supported,
+            quality.0,
+            source.active,
+            wake_eye.iter().next().map(|t| t.translation()),
+            time.delta_secs(),
+            time.elapsed_secs_wrapped(),
+            frozen,
+            tune.e.z,
+            tune.d.w,
+        ) {
+            *liquid_dirty = true;
+        }
+    }
+    // MONKEY (forever water): advance the FFT layers to the water clock while enhanced water
+    // is in view (Classic, and a dry view, cost nothing). A frozen capture clock computes once.
+    if source.active {
+        // MONKEY (water W2): N by the tier, on the GPU where it can run; 0 is this CPU path.
+        let n = super::fft_gpu::choose_n(quality.0, super::fft_gpu::env_n(), |n| {
+            matches!((&adapter, &device), (Some(a), Some(d)) if super::fft_gpu::gpu_supported(a, d, n))
+        });
+        if n != fft.gpu_n {
+            fft.gpu_n = n;
+            if let Some(image) = images.get_mut(&fft_image.0) {
+                if super::fft_gpu::shape_image(image, n) {
+                    *liquid_dirty = true;
+                }
+            }
+            fft_gpu.n = n;
+            fft.gpu_last_t = None;
+            fft.gpu_frozen_at = None;
+            info!("MONKEY water: FFT layers {}", if n == 0 { "on the CPU, N 64".to_string() } else { format!("on the GPU, N {n}") });
+        }
+        // A reshaped image is a new GPU texture behind the same handle: rebind every liquid.
+        if std::mem::take(&mut *liquid_dirty) {
+            let ids: Vec<_> = materials.ids().collect();
+            for id in ids {
+                let _ = materials.get_mut(id);
+            }
+        }
+        let t = super::waves::water_anim_time(time.elapsed_secs_wrapped());
+        // MONKEY (wind 2): the wind's gains for this frame's spectrum (calm = the shipped sea).
+        // MONKEY (water W5): the sea state: the wind speed (profile base x the eased weather gain,
+        // or `WOW_WATER_WIND`) over the fine-weather reference, eased once more (tau 6 s), instant
+        // on the first frame, under a forced wind and on a deterministic capture.
+        let forced = super::fft::forced_sea_wind();
+        let (base, gain, veer) = wind.as_deref().map_or((super::fft::SEA_STATE_REF_WIND, 1.0, 0.0), |w| {
+            (w.profile.base_speed, w.gain, w.sample.heading_deg - w.profile.heading_deg)
+        });
+        let target = super::fft::sea_state_target(base, gain, forced);
+        let instant = forced.is_some() || crate::dev_state::deterministic_run();
+        let ratio = match *sea_state {
+            Some(r) if !instant => super::fft::ease_sea_state(r, target, time.delta_secs()),
+            _ => target,
+        };
+        *sea_state = Some(ratio);
+        let wave = super::fft::WaveWind::for_gain(ratio, veer);
+        fft_gpu.wind = wave;
+        fft.set_wave_wind(wave);
+        // `WOW_WATER_FFT_LIVE=1`: a capture recomputes the layers every frame (the cost probe).
+        let frozen = crate::dev_state::deterministic_run() && !super::fft_gpu::live_override();
+        if n == 0 {
+            if fft.advance(t, frozen) {
+                fft_upload.bytes = std::sync::Arc::new(fft.bytes());
+                fft_upload.generation += 1;
+            }
+        } else {
+            let (mut last, mut at) = (fft.gpu_last_t, fft.gpu_frozen_at);
+            if let Some(steps) = super::fft_gpu::steps_for(t, frozen, &mut last, &mut at) {
+                let steps = super::fft_gpu::repeat_for_probe(steps);
+                fft_gpu.steps = std::sync::Arc::new(steps);
+                fft_gpu.generation += 1;
+            }
+            fft.gpu_last_t = last;
+            fft.gpu_frozen_at = at;
         }
     }
 }

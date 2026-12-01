@@ -298,6 +298,7 @@ fn build_wmo_liquid_mesh(lq: &WmoLiquid) -> Option<LiquidMesh> {
         sound_nibble: type_nibble,
         // The body colour's MOMT index; MOMT is in the root, so the spawner resolves it.
         material_id: Some(lq.material_id),
+        flow: Vec::new(), // MONKEY (water flow): WMO liquid has no authored flow
         kind,
     })
 }

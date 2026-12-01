@@ -13,6 +13,12 @@ workspace = true
 # `dev` is forwarded here, or unification would put it back in a player build.
 default = ["dev"]
 dev = ["benilla-formats/dev"]
+# MONKEY (forever water): embed six painted water-foam masks from `data/forever_foam` (not
+# distributed in this repository, see `src/forever_foam.rs`). Off: procedural stand-ins.
+forever-foam = []
+# MONKEY (forever flow): embed per-tile river flow maps from `data/forever_flow` (not
+# distributed in this repository, see `src/forever_flow.rs`). Off: authored currents only.
+forever-flow = []
 
 [dependencies]
 anyhow.workspace = true

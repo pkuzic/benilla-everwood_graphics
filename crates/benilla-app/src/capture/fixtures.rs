@@ -1784,6 +1784,14 @@ pub(super) fn seed_ui_fixture(
             // with plates off, so no glyph rides over the body.
             UiFixture::Subject { kind, at } => {
                 use benilla_protocol::messages::ObjectFields;
+                // MONKEY (W1): `WOW_CAPTURE_SUBJECT_AT=x,y,z` moves the subject (WoW coords, feet).
+                let at = std::env::var("WOW_CAPTURE_SUBJECT_AT")
+                    .ok()
+                    .and_then(|v| {
+                        let p: Vec<f32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                        (p.len() == 3).then(|| [p[0], p[1], p[2]])
+                    })
+                    .unwrap_or(at);
                 let transform = Transform {
                     translation: wow_to_bevy(at),
                     rotation: Quat::from_rotation_y(SUBJECT_YAW),
@@ -1807,6 +1815,35 @@ pub(super) fn seed_ui_fixture(
                             transform,
                             Visibility::default(),
                         ));
+                    }
+                    SubjectKind::Player => {
+                        const WADER_GUID: u64 = 0x53;
+                        names.insert_player(WADER_GUID, "Wader".into(), None);
+                        let mut wader = commands.spawn((
+                            crate::net::Guid(WADER_GUID),
+                            crate::net::NetEntity {
+                                kind: benilla_protocol::EntityKind::Player,
+                                // HumanMale, the body a human `UNIT_FIELD_DISPLAYID` carries.
+                                display_id: Some(49),
+                                scale: 1.0,
+                            },
+                            crate::net::ObjectStore(ObjectFields::from_pairs(&[
+                                (22, 100),    // UNIT_FIELD_HEALTH
+                                (28, 100),    // UNIT_FIELD_MAXHEALTH
+                                (34, 60),     // UNIT_FIELD_LEVEL
+                                (35, 1),      // UNIT_FIELD_FACTIONTEMPLATE: human
+                                (36, 0x0101), // UNIT_FIELD_BYTES_0: race human, class warrior
+                            ])),
+                            transform,
+                            Visibility::default(),
+                        ));
+                        // MONKEY (W2): `WOW_CAPTURE_SUBJECT_FADE=0.5` draws the wader fading.
+                        if let Some(a) = std::env::var("WOW_CAPTURE_SUBJECT_FADE")
+                            .ok()
+                            .and_then(|v| v.parse::<f32>().ok())
+                        {
+                            wader.insert(crate::aura_visual::AuraNodes::fixture_alpha(a.clamp(0.0, 1.0)));
+                        }
                     }
                     SubjectKind::Chest => {
                         commands.spawn((

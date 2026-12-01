@@ -303,14 +303,19 @@ fn band_one(
     // the radius by its row-0 scale (`0x708478`). The bound here is the armed idle's CAaBox, so the
     // slack is its circumscribed sphere; a wider band costs only a copy the clip empties.
     let was = band.as_ref().is_some_and(|b| b.straddles);
+    // MONKEY (water W2): a model wholly on one side keeps the plane with side 0 (no clip, not
+    // straddling), so a far-side copy drawn after Enhanced water knows its waterline
+    // (`liquid::far_side`); the clip and every verdict read only the side.
+    let mut straddling = false;
     let word = unit.bound.and_then(|b| {
         let centre = gt.transform_point(Vec3::from(b.center));
         let r = gt.affine().matrix3.x_axis.length() * Vec3::from(b.half_extents).length();
         let d = crate::particles::water_height(interleave, Some(entity), centre)?;
-        straddles(d, r, was).then_some([centre.y - d, near_side])
+        straddling = straddles(d, r, was);
+        Some([centre.y - d, if straddling { near_side } else { 0.0 }])
     });
     clips.set(rig.slot, word.unwrap_or(NO_CLIP));
-    band_edge(commands, entity, band, word.is_some());
+    band_edge(commands, entity, band, straddling);
 }
 
 /// A straddle candidate: the batch, what its twin copies, its verdict and its twin.
@@ -410,6 +415,10 @@ fn trace(what: &str, part: Entity) {
     benilla_assets::trace::line("fx", &format!("straddle-twin {what} part={part}"));
 }
 
+/// MONKEY (water W2): the clip-region upload, for `liquid::far_side`'s slot-0 switch after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ClipUpload;
+
 /// Render world: write the whole region to the shared buffer on a change; studio buffers stay zero.
 fn upload_water_clips(
     queue: Res<RenderQueue>,
@@ -454,7 +463,9 @@ pub fn plugin(app: &mut App) {
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(
             Render,
-            upload_water_clips.in_set(RenderSystems::PrepareResources),
+            upload_water_clips
+                .in_set(ClipUpload)
+                .in_set(RenderSystems::PrepareResources),
         );
     }
 }

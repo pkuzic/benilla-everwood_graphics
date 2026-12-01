@@ -129,7 +129,14 @@ pub struct MclqChunk {
     /// shared. `0x40`, fishable, is unread: the reference's only reader (`0x69b5d0`) has no
     /// caller, and the server decides fishability.
     pub tile_flags: [u8; 64],
+    /// MONKEY (water flow): the raw 84-byte flow tail (`u32 n_flowvs` + 2 × 40-byte `SWFlowv`),
+    /// `None` when the block is too short to hold it. Decoded and validated by
+    /// `benilla_formats::liquid_flow` (the MCLQ flow-slot contract).
+    pub flow_tail: Option<[u8; MCLQ_FLOW_TAIL]>,
 }
+
+/// MONKEY (water flow): bytes of an MCLQ block's flow tail, after the cell flags.
+pub const MCLQ_FLOW_TAIL: usize = 84;
 
 /// MCNK header flag bit 1: a chunk a mover may not enter, the bands along mountain rims such as
 /// Searing Gorge's. The reference's header walk copies it to its chunk flag `0x40` (`0x6af5f0`).
@@ -696,7 +703,7 @@ fn read_mclq_blocks(sub: &[u8], mcnk_flags: u32) -> Vec<MclqChunk> {
 }
 
 /// Too-short MCLQ data is no liquid, not an error. The minimum stops short of [`MCLQ_BLOCK`]: the
-/// trailing flow data is unread.
+/// flow tail is optional (kept raw in `flow_tail` when present).
 fn read_mclq_block(sub: &[u8]) -> Option<MclqChunk> {
     const NEED: usize = 8 + 81 * 8 + 64;
     if sub.len() < NEED {
@@ -713,11 +720,16 @@ fn read_mclq_block(sub: &[u8]) -> Option<MclqChunk> {
         });
     }
     let tile_flags = sub.bytes_at(8 + 81 * 8, 64)?.try_into().ok()?;
+    // MONKEY (water flow): keep the flow tail raw when the block holds it; a short block has none.
+    let flow_tail = sub
+        .get(NEED..NEED + MCLQ_FLOW_TAIL)
+        .and_then(|b| b.try_into().ok());
     Some(MclqChunk {
         min_height,
         max_height,
         vertices,
         tile_flags,
+        flow_tail,
     })
 }
 

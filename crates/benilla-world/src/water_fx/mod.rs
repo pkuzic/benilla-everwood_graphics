@@ -61,7 +61,15 @@ pub enum WaterFoamKind {
     Ring,
     Wake,
     Splash,
+    /// MONKEY (water W4-D): a spell landing on the water (a ground cast's dest point, an area
+    /// spell's shard). It rings the surface-wake field only (Enhanced/High) and draws no foam
+    /// sprite, so Classic water is unchanged. Dropped when the point is more than
+    /// [`IMPACT_HEIGHT_YD`] above or below the surface (a bridge, a cave under the lake).
+    Impact,
 }
+
+/// MONKEY (water W4-D): the vertical window a [`WaterFoamKind::Impact`] must land in (yd).
+pub const IMPACT_HEIGHT_YD: f32 = 3.0;
 
 /// MONKEY: one caller-authored foam patch on loaded water. Heading is WoW radians; sizes
 /// are half-widths in yards, growth is yd/s, lifetime is seconds, peak alpha is 0..1.
@@ -347,6 +355,14 @@ fn drive_unit(
     // MONKEY (swim waves) — `WaterQuality >= 1`. The ONE gate on the readability pass; at `false`
     // every line it touches below is the reference's.
     enhanced: bool,
+    // MONKEY (water W4-C): the surface-wake field's feed (Enhanced+ only): last frame's position,
+    // the frame time, the unit's ring phase.
+    (prev, dt, phase, wake): (
+        Option<Vec3>,
+        f32,
+        f32,
+        Option<&mut crate::liquid::WaterWakeSources>,
+    ),
 ) {
     let gate = (GATE_DEPTH_FRAC * h).max(1.0);
     foam_state.active = true;
@@ -368,6 +384,15 @@ fn drive_unit(
     let wading_now = depth > ONESHOT_DEPTH_FRAC * h;
     let oneshot = wading_now != foam_state.wading;
     foam_state.wading = wading_now;
+
+    // MONKEY (water W4-C): the unit pushes the surface-wake field (Enhanced+); while the field
+    // runs, the foam-sprite WAKE retires below (Classic, and the rings, are untouched).
+    let wake_live = enhanced && wake.as_ref().is_some_and(|w| w.live());
+    if wake_live {
+        if let Some(w) = wake {
+            w.feed_unit(prev, pos, dt, depth, gate, scale, oneshot && wading_now, phase);
+        }
+    }
 
     // MONKEY (swim waves) — how this record should READ (Enhanced only; `FoamLook::CLASSIC`
     // reproduces the reference exactly). The swim half is the depth law evaluated here rather
@@ -417,7 +442,10 @@ fn drive_unit(
         (false, WadeState::Translating { heading, .. }) => heading,
         _ => rand01(&mut foam_state.rng) * std::f32::consts::TAU,
     };
-    emit_record(alloc, index, water, [wow[0], wow[1]], &p, heading, now);
+    // MONKEY (water W4-C): the field draws the wake; the cooldown below still runs.
+    if p.ring || !wake_live {
+        emit_record(alloc, index, water, [wow[0], wow[1]], &p, heading, now);
+    }
     // The shared cooldown cell: the one-shot resets it; a ring pulses on the 400+U[0,50) ms law;
     // a wake re-arms on the distance law (one decal per ~0.625 yd of travel).
     let mut uni = |a: f32, b: f32| a + (b - a) * rand01(&mut foam_state.rng);
@@ -446,6 +474,8 @@ fn emit_water_foam(
     water: Query<(Entity, &WaterChunkInfo, &FoamPatch)>,
     index: Res<WaterIndex>,
     ripples: Option<Res<WaterRipples>>,
+    // MONKEY (water W4-C): the surface-wake field's sources.
+    mut wake: Option<ResMut<crate::liquid::WaterWakeSources>>,
 ) {
     if materials.is_none() {
         return;
@@ -497,7 +527,17 @@ fn emit_water_foam(
                 }
             };
             drive_unit(
-                uf, &mut alloc, body, state, scale, h, &water, &index, now, enhanced,
+                uf,
+                &mut alloc,
+                body,
+                state,
+                scale,
+                h,
+                &water,
+                &index,
+                now,
+                enhanced,
+                (prev, dt, 0.0, wake.as_deref_mut()),
             );
         }
 
@@ -551,8 +591,19 @@ fn emit_water_foam(
                     pool[alloc_slot(other_cursor, SELF_SLOTS, POOL_SIZE - SELF_SLOTS)] = Some(rec);
                 }
             };
+            let phase = (seed % 6283) as f32 * 1.0e-3;
             drive_unit(
-                uf, &mut alloc, pos, state, unit.scale, h, &water, &index, now, enhanced,
+                uf,
+                &mut alloc,
+                pos,
+                state,
+                unit.scale,
+                h,
+                &water,
+                &index,
+                now,
+                enhanced,
+                (prev_pos, dt, phase, wake.as_deref_mut()),
             );
         }
     }
@@ -571,6 +622,8 @@ fn emit_plugin_foam(
     index: Res<WaterIndex>,
     rooms: Query<&crate::wmo_portal::UnitWmoRoom>,
     placements: crate::liquid::RoomPlacements,
+    // MONKEY (water W4-C): a splash rings the surface-wake field too.
+    mut wake: Option<ResMut<crate::liquid::WaterWakeSources>>,
 ) {
     for request in requests.read() {
         if assets.is_none()
@@ -613,8 +666,23 @@ fn emit_plugin_foam(
                 info.water_z_at(wow[0], wow[1]).map(|z| (e, z))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if host.is_none() {
+        let Some((_, surface_z)) = host else {
             continue;
+        };
+        // MONKEY (water W4-D): a spell impact pushes the wake field and nothing else.
+        if request.kind == WaterFoamKind::Impact {
+            if (request.center_bevy.y - surface_z).abs() <= IMPACT_HEIGHT_YD {
+                if let Some(w) = wake.as_deref_mut().filter(|w| w.live()) {
+                    let at = Vec3::new(request.center_bevy.x, surface_z, request.center_bevy.z);
+                    w.feed_splash(at, request.start_size);
+                }
+            }
+            continue;
+        }
+        if request.kind == WaterFoamKind::Splash {
+            if let Some(w) = wake.as_deref_mut().filter(|w| w.live()) {
+                w.feed_splash(request.center_bevy, request.start_size);
+            }
         }
         let p = FoamParams {
             size0: request.start_size,
@@ -805,6 +873,63 @@ impl Plugin for WaterFxPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // MONKEY (water W4-D): a spell impact rings the wake field only near the surface, and never
+    // takes a foam-sprite slot.
+    #[test]
+    fn spell_impacts_ring_the_wake_field_only_at_the_surface() {
+        let mut app = App::new();
+        app.add_message::<WaterFoamSpawn>()
+            .init_resource::<Time>()
+            .init_resource::<WaterIndex>()
+            .init_resource::<WaterFoam>()
+            .insert_resource(crate::liquid::WaterWakeSources {
+                list: Vec::new(),
+                live: true,
+            })
+            .insert_resource(FoamAssets {
+                ring: Handle::default(),
+                wake: Handle::default(),
+            })
+            .add_systems(
+                Update,
+                (crate::liquid::maintain_water_index, emit_plugin_foam).chain(),
+            );
+        app.world_mut().spawn((
+            WaterChunkInfo::new(
+                crate::liquid::LiquidSource::AdtChunk,
+                benilla_formats::LiquidKind::Still,
+                [2, 2],
+                vec![
+                    [0.0, 0.0, 5.0],
+                    [10.0, 0.0, 5.0],
+                    [0.0, 10.0, 5.0],
+                    [10.0, 10.0, 5.0],
+                ],
+                vec![true],
+            ),
+            FoamPatch,
+        ));
+        let impact = |wow: [f32; 3]| WaterFoamSpawn {
+            subject: None,
+            center_bevy: wow_to_bevy(wow),
+            kind: WaterFoamKind::Impact,
+            heading: 0.0,
+            start_size: 1.5,
+            growth: 0.0,
+            lifetime: 1.0,
+            peak_alpha: 1.0,
+        };
+        // On the water (half a yard up), on a bridge 15 yd above it, and on dry ground.
+        for wow in [[2.0, 2.0, 5.5], [3.0, 3.0, 20.0], [50.0, 50.0, 5.0]] {
+            app.world_mut().write_message(impact(wow));
+        }
+        app.update();
+        let wake = app.world().resource::<crate::liquid::WaterWakeSources>();
+        assert_eq!(wake.list.len(), 1);
+        let foam = app.world().resource::<WaterFoam>();
+        assert!(foam.plugin_pool.iter().all(Option::is_none));
+    }
 
     // MONKEY: test the public message ingress, real wet-cell lookup, and independent allocation.
     #[test]

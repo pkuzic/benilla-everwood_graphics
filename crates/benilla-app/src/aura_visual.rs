@@ -99,6 +99,19 @@ impl AuraNodes {
         self.started = now;
     }
 
+    /// MONKEY (W2 capture): a unit held at `alpha` by one alpha node, as a stealth-like aura
+    /// leaves it, settled (no ramp): the capture fixture's fading wader.
+    pub(crate) fn fixture_alpha(alpha: f32) -> Self {
+        Self {
+            alpha: vec![(0, alpha)],
+            base: 1.0,
+            current: alpha,
+            from: alpha,
+            to: alpha,
+            ..Default::default()
+        }
+    }
+
     fn tick(&mut self, now: f32) -> f32 {
         let t = (now - self.started) / AURA_ALPHA_FADE_SECS;
         self.current = fade_alpha(self.from, self.to, t);

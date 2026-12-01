@@ -38,7 +38,7 @@ pull request.
 - Per-zone colour grading (day/night LUTs)
 
 **Water**
-- Enhanced water: refraction, caustics, depth colour, screen-space reflections
+- Enhanced water (WoW Forever technique): live FFT waves carried by the river current, clear absorption with in-scatter, sky reflection with GGX sun glints, refraction, painted foam
 - Enhanced city and building water (Stormwind canals)
 - Gerstner waves with whitecaps, finer mesh up close
 

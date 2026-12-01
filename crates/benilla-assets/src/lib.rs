@@ -17,9 +17,16 @@ pub mod column_grid;
 pub mod coords;
 pub mod materials;
 mod water_depth;
+// MONKEY (forever water): the painted foam masks (art behind the `forever-foam` feature, not distributed here).
+pub mod forever_foam;
+// MONKEY (forever flow): the river flow maps (data behind the `forever-flow` feature, not distributed here).
+pub mod forever_flow;
 pub use water_depth::{
-    WaterColourImage, WaterDepthImage, WaterMirrorImage, WaterQuality, WaterReflections,
-    WaterUniform,
+    WaterColourImage, WaterDepthImage, WaterFftImage, WaterFoamImage, WaterMirrorImage,
+    WaterQuality, WaterReflections, WaterShoreImage, WaterTune, WaterTuneFile, WaterUniform,
+    // MONKEY (water W4-C): the surface-wake field.
+    WaterWakeImage, WAKE_DX, WAKE_N,
+    WATER_SHORE_LAYERS, WATER_SHORE_RES, WATER_SHORE_SIDE, WATER_SHORE_TILES, WATER_FFT_ARRAY, WATER_FFT_LAYERS, WATER_FFT_MIPS, WATER_FFT_N, WATER_FFT_SETS,
 };
 pub mod minimap_grid;
 mod spatial_cache;

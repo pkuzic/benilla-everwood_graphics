@@ -21,6 +21,8 @@ test-support = []
 
 [dependencies]
 avian3d = "0.6"
+# MONKEY (forever water): the open build has no `forever-foam` data: the foam masks are the
+# procedural stand-ins of `benilla-assets/src/forever_foam.rs`.
 benilla-assets = { path = "../benilla-assets", default-features = false }
 benilla-formats = { path = "../benilla-formats", default-features = false }
 # No `benilla-protocol`: the engine renders a world and does not speak the protocol.
@@ -28,6 +30,8 @@ benilla-formats = { path = "../benilla-formats", default-features = false }
 benilla-wmo = { path = "../benilla-wmo" }
 bevy.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
+# MONKEY (forever water): f16 packing of the FFT wave layers (`liquid/fft.rs`).
+half = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # macOS AppKit calls, at `benilla-app`'s pins so the graph has one objc2.

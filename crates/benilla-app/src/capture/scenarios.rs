@@ -155,6 +155,9 @@ pub(super) enum SubjectKind {
     /// `World\SkillActivated\Containers\TreasureChest01.mdx` (`GameObjectDisplayInfo` 259) at its
     /// closed rest pose.
     Chest,
+    /// MONKEY (W1, legs in shallows): another player, a level-60 human male (display 49), the
+    /// body a wader shows through the water.
+    Player,
 }
 
 /// The on-demand Northshire framings at the Human start (`SPAWN_XY` (-8949.95, -132.49), ground
@@ -512,6 +515,32 @@ pub(super) const ON_DEMAND: &[Scenario] = &[
         look: [-8779.29, 830.71, 78.91],
         minute: 1110,
         ui: None,
+    },
+    // MONKEY (W1, legs in shallows): a human wading the Elwynn river (the `name-water` wolf's spot),
+    // its feet a yard under the surface, from a third-person camera on the bank: the legs and the
+    // bed must show through the water, fading with depth (owner screenshot 2026-11-10).
+    Scenario {
+        name: "water-legs",
+        map: Some(MAP_AZEROTH),
+        eye: [-9520.5, -322.0, 64.6],
+        look: [-9512.97, -331.29, 61.0],
+        minute: 720,
+        ui: Some(UiFixture::Subject {
+            kind: SubjectKind::Player,
+            at: [-9512.97, -331.29, 60.4],
+        }),
+    },
+    // The same wader from straight above the water's edge, looking down through the column.
+    Scenario {
+        name: "water-legs-top",
+        map: Some(MAP_AZEROTH),
+        eye: [-9515.0, -328.0, 66.5],
+        look: [-9512.97, -331.29, 60.6],
+        minute: 720,
+        ui: Some(UiFixture::Subject {
+            kind: SubjectKind::Player,
+            at: [-9512.97, -331.29, 60.4],
+        }),
     },
     // Enhanced-water contact probe: lower, closer view across the Elwynn river bank.
     Scenario {

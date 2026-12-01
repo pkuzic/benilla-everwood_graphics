@@ -69,8 +69,10 @@ struct MirrorState {
     log_frames: u32,
 }
 
-/// `WOW_WATER_REFLECT=0|1` overrides the (always-planar) default for this run, as `WOW_WATER` does
-/// the tier; 0 is a dev A/B switch, there is no player option. The
+/// `WOW_WATER_REFLECT=0|1|2` overrides the default for this run, as `WOW_WATER` does the tier:
+/// MONKEY (forever water): 0 (default) sky-only reflection, WoW Forever's look; 1 the planar mirror
+/// (with the screen-space march as its fallback); 2 the screen-space march alone. Dev switches,
+/// there is no player option. The
 /// tier's own override is read here too: `scene_depth.rs` re-applies it only in `Last`, after the
 /// options bridge has put the saved tier back for the frame, and the mirror is decided before that.
 #[derive(Resource)]
@@ -92,7 +94,7 @@ impl Plugin for WaterMirrorPlugin {
         let value = std::env::var("WOW_WATER_REFLECT")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
-            .filter(|v| *v <= 1);
+            .filter(|v| *v <= 2);
         if let Some(value) = value {
             app.insert_resource(WaterReflections(value));
         }
@@ -306,10 +308,15 @@ fn drive_mirror(
             );
         }
     }
-    let publish = match state.plane {
+    let mut publish = match state.plane {
         Some(plane) if state.live_frames >= 2 => Vec4::new(1.0, plane, 0.0, 0.0),
         _ => Vec4::ZERO,
     };
+    // MONKEY (forever water): w = 1 when High may reflect the SCENERY (planar mirror or the
+    // screen-space march, `WOW_WATER_REFLECT=1|2`); 0, the default, is WoW Forever's sky-only look.
+    if tier >= 2 && reflections.0 >= 1 {
+        publish.w = 1.0;
+    }
     if publish != state.published {
         state.published = publish;
         let ids: Vec<_> = materials

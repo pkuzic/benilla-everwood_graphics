@@ -29,7 +29,7 @@
     mesh_view_bindings::{view, globals},
 }
 // MONKEY (enhanced water): the optional water module - see enhanced_water.wgsl and WATER.md.
-#import benilla::enhanced_water::{water_active, water_swell, enhanced_water, WaterFragment}
+#import benilla::enhanced_water::{water_active, water_swell, water_fft_displace, enhanced_water, WaterFragment}
 // MONKEY (p0 MonkeyFrame): the programme block's struct, mirrored after the point table.
 #import benilla::monkey_frame
 // MONKEY (p0 fog hook): the one distance-fog law every receiver calls.
@@ -87,6 +87,9 @@ struct LiquidVsOut {
     @location(6) @interpolate(flat) room_fog: u32,
     // MONKEY (reviewfix): the analytic water domain before the ocean's vertex displacement.
     @location(7) source_xz: vec2<f32>,
+    // MONKEY (water flow): the authored current, `(flow.x, flow.z, turbulence, 1)` in Bevy XZ yd/s,
+    // from the TANGENT attribute `liquid/flow.rs` writes on ADT water that has flow; zero elsewhere.
+    @location(8) flow: vec4<f32>,
 }
 
 // Sun sheen (`secondary`): the Blinn highlight `light_spec.rgb · (N·H)^shininess`.
@@ -152,6 +155,14 @@ fn vertex(in: Vertex) -> LiquidVsOut {
     out.source_xz = out.world_position.xz;
     // MONKEY (enhanced water): ocean Gerstner displacement; zero on Classic/other surfaces.
     out.world_position += vec4<f32>(water_swell(out.source_xz, in.uv_b.x, in.uv_b.y), 0.0);
+    // MONKEY (water W4-A): Forever's FFT displacement (VS 7552022); zero on Classic and the W3 path.
+#ifdef VERTEX_TANGENTS
+    let vertex_flow = in.tangent;
+#else
+    let vertex_flow = vec4<f32>(0.0);
+#endif
+    out.world_position += vec4<f32>(water_fft_displace(out.source_xz, in.uv_b.x, in.uv_b.y,
+        vertex_flow, out.world_position.xyz), 0.0);
     out.clip_position = position_world_to_clip(out.world_position.xyz);
     out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
     out.uv = in.uv;
@@ -159,6 +170,11 @@ fn vertex(in: Vertex) -> LiquidVsOut {
     out.vcolor = in.color;
 #else
     out.vcolor = vec4<f32>(1.0);
+#endif
+#ifdef VERTEX_TANGENTS
+    out.flow = in.tangent;
+#else
+    out.flow = vec4<f32>(0.0);
 #endif
     // Depth coordinate V (0..1) in UV1.x: the swatch row on ADT water, the alpha ramp on WMO.
     out.depth = in.uv_b.x;
@@ -225,7 +241,7 @@ fn fragment(in: LiquidVsOut) -> @location(0) vec4<f32> {
             // MONKEY (water): the enhanced interior arm consumes the MOMT colour already carried
             // by the reference fragment interface; exterior/ADT vertices supply white.
             WaterFragment(in.clip_position, in.world_position, in.source_xz, in.depth, in.vcolor,
-                in.room_fog),
+                in.room_fog, in.flow),
             shallow_enhanced, deep_enhanced);
     }
 

@@ -215,15 +215,40 @@ pub(super) fn arm_ground_effects(
     }
 }
 
+/// MONKEY (water W4-D): the ring a ground cast's dest point pushes into the water (radius, yd).
+const IMPACT_RING_YD: f32 = 1.5;
+/// MONKEY (water W4-D): the ring one area-spell shard pushes (radius, yd).
+const SHARD_RING_YD: f32 = 0.6;
+
+/// MONKEY (water W4-D): a spell impact for the water: the water side drops it when no water is
+/// under `at` or the surface is more than `IMPACT_HEIGHT_YD` away, and draws no foam sprite.
+fn water_impact(at: Vec3, radius: f32) -> benilla_world::WaterFoamSpawn {
+    benilla_world::WaterFoamSpawn {
+        subject: None,
+        center_bevy: at,
+        kind: benilla_world::WaterFoamKind::Impact,
+        heading: 0.0,
+        start_size: radius,
+        growth: 0.0,
+        lifetime: 1.0,
+        peak_alpha: 1.0,
+    }
+}
+
 /// Spawn the GO dest one-shots at once, never waiting on the DynamicObject create that follows.
 pub(super) fn spawn_ground_bursts(
     mut commands: Commands,
     mut bursts: MessageReader<GroundBurst>,
     fx: Option<ResMut<SpellFx>>,
     asset_server: Res<AssetServer>,
+    // MONKEY (water W4-D): a ground cast landing on water rings the surface-wake field.
+    mut water: Option<ResMut<Messages<benilla_world::WaterFoamSpawn>>>,
 ) {
     let Some(mut fx) = fx else { return };
     for burst in bursts.read() {
+        if let Some(w) = water.as_deref_mut() {
+            w.write(water_impact(burst.pos, IMPACT_RING_YD));
+        }
         ensure_model(&mut fx, &asset_server, &burst.path);
         commands.spawn((
             GroundFx::new(burst.path.clone(), false),
@@ -239,6 +264,8 @@ pub(super) fn tick_shard_emitters(
     mut commands: Commands,
     time: Res<Time>,
     mut emitters: Query<(&mut ShardEmitter, &GlobalTransform)>,
+    // MONKEY (water W4-D): each shard landing on water rings the surface-wake field.
+    mut water: Option<ResMut<Messages<benilla_world::WaterFoamSpawn>>>,
 ) {
     for (mut em, tf) in &mut emitters {
         em.accum += em.rate * time.delta_secs();
@@ -255,6 +282,9 @@ pub(super) fn tick_shard_emitters(
             let r = em.radius * u1.sqrt();
             let theta = u2 * std::f32::consts::TAU;
             let offset = Vec3::new(r * theta.cos(), 0.0, r * theta.sin());
+            if let Some(w) = water.as_deref_mut() {
+                w.write(water_impact(tf.translation() + offset, SHARD_RING_YD));
+            }
             commands.spawn((
                 GroundFx::new(em.path.clone(), false),
                 Transform::from_translation(tf.translation() + offset),

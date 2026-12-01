@@ -186,6 +186,8 @@ pub use loading_route::{
     RouteQuad, RouteVertex, TaxiLegTable,
 };
 mod liquid;
+// MONKEY (water flow): the authored MCLQ current (the MCLQ flow-slot contract).
+pub mod liquid_flow;
 pub use liquid::{LiquidKind, LiquidMesh};
 mod maps;
 pub use maps::{load_map_catalog, MapBattlegroundColumns, MapCatalog};

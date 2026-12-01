@@ -98,6 +98,9 @@ pub struct LiquidMesh {
     /// WMO only: the MLIQ header's `materialId`, an index into the root's MOMT, whose `diffColor`
     /// is the reference's interior water body colour. `None` on the ADT path.
     pub material_id: Option<u16>,
+    /// MONKEY (water flow): the authored current points of this MCLQ block (validated, WoW world
+    /// coords; the MCLQ flow-slot contract). Empty on every stock tile and on WMO liquid.
+    pub flow: Vec<crate::liquid_flow::FlowPoint>,
     pub kind: LiquidKind,
 }
 
@@ -238,6 +241,12 @@ pub(crate) fn build_liquid_mesh(mclq: &MclqChunk, position: [f32; 3]) -> Option<
         indices,
         sound_nibble,
         material_id: None, // ADT liquid has no MOMT to index
+        // MONKEY (water flow): every MCLQ layer of a chunk carries the same authored flow.
+        flow: mclq
+            .flow_tail
+            .as_ref()
+            .map(|t| crate::liquid_flow::parse_mclq_flow(t))
+            .unwrap_or_default(),
         kind,
     })
 }

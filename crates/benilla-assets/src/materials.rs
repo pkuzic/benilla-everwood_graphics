@@ -459,6 +459,23 @@ pub struct LiquidExt {
     /// MONKEY (planar water): the mirrored view (`liquid/mirror.rs`), loaded and filtered by hand.
     #[texture(107, sample_type = "float", filterable = false, visibility(fragment))]
     pub mirror_colour: Handle<Image>,
+    /// MONKEY (forever water): the live FFT wave layers (`benilla-world` `liquid/fft.rs`):
+    /// three maps per layer (`WATER_FFT_SETS`), trilinear and repeating. MONKEY (water W4-A): the
+    /// vertex stage reads them too (Forever's FFT displacement, VS 7552022).
+    #[texture(108, dimension = "2d_array", visibility(vertex, fragment))]
+    #[sampler(109, visibility(vertex, fragment))]
+    pub fft: Handle<Image>,
+    /// MONKEY (forever water): the six painted foam masks (`forever_foam.rs`), sampled with 109.
+    #[texture(110, dimension = "2d_array", visibility(fragment))]
+    pub foam: Handle<Image>,
+    /// MONKEY (water W4-B): Forever's per-tile depth / shore maps (`WaterShoreImage`, built from
+    /// the terrain by `benilla-world` `liquid/shore.rs`), read by both stages with sampler 109.
+    #[texture(111, dimension = "2d_array", visibility(vertex, fragment))]
+    pub shore: Handle<Image>,
+    /// MONKEY (water W4-C): the surface-wake field (`WaterWakeImage`, `benilla-world`
+    /// `liquid/wake.rs`), sampled with 109 by the fragment stage.
+    #[texture(112, visibility(fragment))]
+    pub wake: Handle<Image>,
     /// The kind's animated frames (`lake_a`/`fast_a`/`ocean_h`), stacked as `2d_array` layers
     /// (`Rgba8Unorm`, repeat-sampled). RGB near-black; alpha = the ripple/wave → transparency.
     #[texture(100, dimension = "2d_array", visibility(fragment))]

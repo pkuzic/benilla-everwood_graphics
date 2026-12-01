@@ -97,6 +97,49 @@ struct ModelParams {
 // A fully covered character shadow retains 45% of the authored model lighting.
 const SHADOW_SUN_FLOOR: f32 = 0.45;
 
+// MONKEY (water W2): a far-side copy drawn AFTER Enhanced water (`liquid/far_side.rs`; rig slot
+// 0's clip word `.x` says so - slot 0 never clips) shades itself as seen through the water, since that water shows
+// the frame it refracts, not the framebuffer under it. The stretch of the view ray under the
+// plane `plane` (Bevy Y) absorbs it with Forever's lake sigma (`enhanced_water.wgsl`
+// `SIGMA_LAKE`) and adds the water's in-scatter (its ambient and sun terms, the sky term by the
+// fog colour); the surface's Fresnel reflection (F0 0.02 from air, total internal reflection
+// from below) takes its share of the alpha. Returns `(transmit, in-scatter weight 1 - T, keep)`
+// packed as `rgb = T`, `a = keep`; the caller mixes.
+const FAR_WATER_SIGMA: vec3<f32> = vec3<f32>(0.05, 0.0555556, 0.0625);
+const FAR_WATER_DEEP: vec3<f32> = vec3<f32>(0.443, 0.698, 0.863);
+const FAR_WATER_SKY: vec3<f32> = vec3<f32>(0.608, 0.749, 0.925);
+fn far_water_seen(p: vec3<f32>, eye: vec3<f32>, plane: f32) -> vec4<f32> {
+    let a = eye.y - plane;
+    let b = p.y - plane;
+    let seg = length(eye - p);
+    var under = 0.0;
+    if (a < 0.0 && b < 0.0) {
+        under = seg;
+    } else if (a * b < 0.0) {
+        under = seg * select(-b, -a, a < 0.0) / max(abs(a) + abs(b), 1e-4);
+    }
+    var keep = 1.0;
+    if (a * b < 0.0) {
+        let c = clamp(abs(a - b) / max(seg, 1e-4), 0.0, 1.0);
+        var cos_air = c;
+        if (a < 0.0) {
+            // From below: Snell into the air, total internal reflection past ~48.6 degrees.
+            let sin_t = 1.333 * sqrt(max(1.0 - c * c, 0.0));
+            cos_air = select(sqrt(max(1.0 - sin_t * sin_t, 0.0)), 0.0, sin_t >= 1.0);
+        }
+        keep = 1.0 - (0.02 + 0.98 * pow(1.0 - cos_air, 5.0));
+    }
+    return vec4<f32>(exp(-FAR_WATER_SIGMA * min(under, 200.0)), keep);
+}
+fn far_water_inscatter() -> vec3<f32> {
+    let amb = wow_light.light_ambient.rgb;
+    let sun = wow_light.light_diffuse.rgb;
+    let sun_up = max(-wow_light.light_sun.y, 0.0);
+    return mix(FAR_WATER_DEEP, FAR_WATER_SKY, 0.30) * amb * 0.42
+        + FAR_WATER_DEEP * sun * 0.20 * sun_up
+        + FAR_WATER_SKY * wow_light.fog_color.rgb * 0.22;
+}
+
 // The shared global light (lighting::global_light): ONE storage buffer every material reads, updated
 // once/frame in place — replaces the per-material light/fog uniforms the old apply_wow_lighting re-pushed
 // each frame. The model reads rows 0-2 (ambient/diffuse/sun) + fog, plus rows 6-12: the disassembled
@@ -2435,6 +2478,20 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             view.world_position, fog_policy == 0u, wow_light.monkey);
     }
 
+#ifdef WOW_WATER_CLIP
+    // MONKEY (water W2): a far-side copy drawn after Enhanced water composites the water over
+    // itself (`far_water_seen`); Classic leaves the switch 0 and draws it before its own water.
+    if (wow_light.water_clip[0].x > 0.5 && (u32(m.clutter_fade.z) & 2048u) != 0u
+        && !is_mod && !is_mod2x) {
+        let seen = far_water_seen(in.world_position.xyz, view.world_position, water_clip.x);
+        if ((u32(m.clutter_fade.z) & 4u) != 0u) {
+            rgb = rgb * seen.rgb;
+        } else {
+            rgb = rgb * seen.rgb + far_water_inscatter() * (vec3<f32>(1.0) - seen.rgb);
+        }
+        faded_alpha = faded_alpha * seen.a;
+    }
+#endif
 
     var out: WowFragOut;
     // Output alpha is `faded_alpha`. Opaque intent (`clutter_fade.z` bit 3) pins it to 1: a no-op

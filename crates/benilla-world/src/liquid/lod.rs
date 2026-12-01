@@ -1,4 +1,9 @@
 //! MONKEY (water LOD): High-quality liquid uses a denser near-camera lattice.
+//! MONKEY (water W5): Enhanced too (the FFT sea's real swell needs ~1 yd of mesh near the camera),
+//! and every non-stitched fine vertex carries [`FINE_MARK`] in UV1.y so the vertex shader knows it
+//! may sample the displacement at the fine lattice's detail (`enhanced_water.wgsl`
+//! `water_fft_displace`). The border to a coarse neighbour is always more than [`ENTER_YARDS`]
+//! from the camera, where the shader falls back to the coarse sampling and the stitch.
 //!
 //! Wgpu has no tessellation stage.  The coarse grid therefore remains the streamed source of
 //! truth, while a 4x bilinear copy is built only when the camera enters the surface's near ring.
@@ -23,6 +28,11 @@ const SUBDIVISIONS: usize = 4;
 const ENTER_YARDS: f32 = 64.0;
 const EXIT_YARDS: f32 = 80.0;
 const MAX_FINE_VERTICES: usize = 65_536;
+/// MONKEY (water W5): UV1.y of a fine-lattice vertex that needs no stitch (stitch tags are >= 1;
+/// a coarse mesh carries 0). Mirrored by `enhanced_water.wgsl` (`stitch > 0.25` = fine).
+pub(super) const FINE_MARK: f32 = 0.5;
+/// MONKEY (water W5): the lowest water tier that builds the near lattice (1 = Enhanced).
+const FINE_MIN_QUALITY: u8 = 1;
 
 /// The coarse asset is retained for the far swap. Only the tiny coverage mask/grid metadata is
 /// duplicated per surface; source vertex attributes remain in `Assets<Mesh>` and are copied only
@@ -64,6 +74,17 @@ impl LiquidLod {
     }
 }
 
+impl LiquidLod {
+    /// MONKEY (water flow): the coarse mesh's attributes changed (the current field): show the
+    /// coarse copy and drop the near lattice, which the next near-ring pass rebuilds from it.
+    pub(super) fn drop_fine(&mut self, current: &mut Mesh3d, meshes: &mut Assets<Mesh>) {
+        if let Some(fine) = self.fine.take() {
+            current.0 = self.coarse.clone();
+            meshes.remove(fine.id());
+        }
+    }
+}
+
 pub(super) fn register(app: &mut App) {
     app.add_systems(Update, update_liquid_lod);
 }
@@ -78,7 +99,7 @@ fn update_liquid_lod(
     let camera = camera.translation().xz();
 
     for (transform, mut current, mut lod) in &mut surfaces {
-        if quality.0 < 2 {
+        if quality.0 < FINE_MIN_QUALITY {
             if let Some(fine) = lod.fine.take() {
                 current.0 = lod.coarse.clone();
                 meshes.remove(fine.id());
@@ -159,7 +180,7 @@ fn stitch_tag(
         let x = if fx == 0 { 0 } else { cols - 1 };
         (sy * cols + x, (sy + 1) * cols + x, ty)
     } else {
-        return 0.0;
+        return FINE_MARK; // MONKEY (water W5)
     };
     let dx = positions[b][0] - positions[a][0];
     let dz = positions[b][2] - positions[a][2];
@@ -207,6 +228,14 @@ fn subdivide(coarse: &Mesh, grid: [u32; 2], wet: &[bool]) -> Option<Mesh> {
         None => None,
         _ => return None,
     };
+    // MONKEY (water flow): the current field rides the TANGENT attribute (`liquid/flow.rs`).
+    let flows = match coarse.attribute(Mesh::ATTRIBUTE_TANGENT) {
+        Some(VertexAttributeValues::Float32x4(values)) if values.len() == positions.len() => {
+            Some(values)
+        }
+        None => None,
+        _ => return None,
+    };
 
     let fine_cols = (cols - 1).checked_mul(SUBDIVISIONS)?.checked_add(1)?;
     let fine_rows = (rows - 1).checked_mul(SUBDIVISIONS)?.checked_add(1)?;
@@ -218,6 +247,7 @@ fn subdivide(coarse: &Mesh, grid: [u32; 2], wet: &[bool]) -> Option<Mesh> {
     let mut fine_uv0 = Vec::with_capacity(fine_count);
     let mut fine_uv1 = Vec::with_capacity(fine_count);
     let mut fine_colours = colours.map(|_| Vec::with_capacity(fine_count));
+    let mut fine_flows = flows.map(|_| Vec::with_capacity(fine_count));
 
     for fy in 0..fine_rows {
         let sy = (fy / SUBDIVISIONS).min(rows - 2);
@@ -233,6 +263,9 @@ fn subdivide(coarse: &Mesh, grid: [u32; 2], wet: &[bool]) -> Option<Mesh> {
             );
             fine_uv1.push(uv1);
             if let (Some(source), Some(output)) = (colours, fine_colours.as_mut()) {
+                output.push(bilerp(source, cols, sx, sy, tx, ty));
+            }
+            if let (Some(source), Some(output)) = (flows, fine_flows.as_mut()) {
                 output.push(bilerp(source, cols, sx, sy, tx, ty));
             }
         }
@@ -265,6 +298,9 @@ fn subdivide(coarse: &Mesh, grid: [u32; 2], wet: &[bool]) -> Option<Mesh> {
     fine.insert_attribute(Mesh::ATTRIBUTE_UV_1, fine_uv1);
     if let Some(colours) = fine_colours {
         fine.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
+    }
+    if let Some(flows) = fine_flows {
+        fine.insert_attribute(Mesh::ATTRIBUTE_TANGENT, flows);
     }
     fine.insert_indices(Indices::U32(indices));
     Some(fine)
@@ -315,10 +351,10 @@ mod tests {
         else {
             panic!("uv1");
         };
-        assert_eq!(uv1[0][1], 0.0, "coarse corner");
+        assert_eq!(uv1[0][1], FINE_MARK, "coarse corner (on the fine lattice)");
         assert_eq!(uv1[2][1], 1.5, "top-edge midpoint, +x at t=0.5");
         assert_eq!(uv1[10][1], 3.5, "left-edge midpoint, +z at t=0.5");
-        assert_eq!(uv1[12][1], 0.0, "interior fine vertex");
+        assert_eq!(uv1[12][1], FINE_MARK, "interior fine vertex");
         assert_eq!(fine.indices().expect("indices").len(), 16 * 6);
     }
 

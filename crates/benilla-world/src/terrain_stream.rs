@@ -323,25 +323,6 @@ fn monkey_wmo_placement_key(uid: u32) -> PlacementKey {
     (1_u64 << 32) | u64::from(uid)
 }
 
-/// MONKEY (weather 4 leaves): a leafy tree model by its file name: "tree" in the name, and none of
-/// the bare, dead, palm, stump or building words.
-pub(crate) fn leaf_tree_path(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    if !name.contains("tree") {
-        return false;
-    }
-    ![
-        "treehut", "stump", "log", "facade", "fallen", "dead", "burnt", "burned", "bare", "snow",
-        "palm", "street", "house",
-    ]
-    .iter()
-    .any(|t| name.contains(t))
-}
-
 /// Doodad and WMO placements, spawned once and refcounted across the tiles that list them.
 #[derive(Resource, Default)]
 pub(crate) struct Placements {
@@ -370,7 +351,7 @@ impl Placements {
         self.by_id.values().flat_map(|p| p.all_entities()).collect()
     }
 
-    /// MONKEY (weather 4 leaves): every leafy M2 tree placement ([`leaf_tree_path`])
+    /// MONKEY (weather 4 leaves): every leafy M2 tree placement ([`crate::liquid::leaf_tree_path`])
     /// within `radius` (horizontal) of `center`, handed to `f` with its world transform and model.
     pub(crate) fn monkey_for_each_tree(
         &self,
@@ -389,10 +370,40 @@ impl Placements {
             let Some(path) = h.path() else {
                 continue;
             };
-            if leaf_tree_path(&path.path().to_string_lossy()) {
+            if crate::liquid::leaf_tree_path(&path.path().to_string_lossy()) {
                 f(&p.transform, h);
             }
         }
+    }
+
+    /// MONKEY (floating leaves): the leafy M2 tree placements within `radius` (horizontal) of
+    /// `center`, as `(trunk base, placement scale)`, appended to `out` (`liquid::leaves`).
+    /// Returns `(placements, M2s in the radius)` for the leaves census.
+    pub(crate) fn monkey_leaf_trees(
+        &self,
+        center: Vec3,
+        radius: f32,
+        out: &mut Vec<(Vec3, f32)>,
+    ) -> (usize, usize) {
+        let r2 = radius * radius;
+        let mut near = 0;
+        for p in self.by_id.values() {
+            let ModelHandle::M2(h) = &p.model else {
+                continue;
+            };
+            let base = p.transform.translation;
+            if base.xz().distance_squared(center.xz()) > r2 {
+                continue;
+            }
+            near += 1;
+            let Some(path) = h.path() else {
+                continue;
+            };
+            if crate::liquid::leaf_tree_path(&path.path().to_string_lossy()) {
+                out.push((base, p.transform.scale.x));
+            }
+        }
+        (self.by_id.len(), near)
     }
 }
 
@@ -1256,6 +1267,8 @@ fn spawn_streamed_tiles(
     let placements = placements.into_inner();
     let wdt_index = state.wdt.as_ref().and_then(|h| wdts.get(h));
     let (cx, cy) = state.focus;
+    // MONKEY (forever flow): which map's Forever flow tiles the spawned tiles seat.
+    let map_dir = state.map_dir.clone();
 
     // Spawn loaded tiles, held inner tiles first and past the budget, the rest nearest first
     // within it. The material binds the shared light buffer, so a new tile is lit and fogged on
@@ -1334,6 +1347,8 @@ fn spawn_streamed_tiles(
                 PickOccluder,
             ));
         }
+        // MONKEY (water W4-B): the tile's terrain and water for the depth / shore bake.
+        tile_ent.insert(crate::liquid::ShoreTileSource::for_tile(tx, ty, &adt.chunks));
         tile.entity = Some(tile_ent.id());
         tile.wall = wall_data.map(|(verts, tris)| {
             commands
@@ -1368,6 +1383,10 @@ fn spawn_streamed_tiles(
             &mut meshes,
             &mut liquid_ents,
         );
+        // MONKEY (forever flow): the tile's river current, despawned with its liquid.
+        if let Some(src) = crate::liquid::ForeverFlowSource::for_tile(map_dir.as_deref(), tx, ty) {
+            liquid_ents.push(commands.spawn(src).id());
+        }
         tile.liquid = liquid_ents;
 
         // Ground clutter per chunk, meshed lazily within ~70 yd by `stream_chunk_clutter`.

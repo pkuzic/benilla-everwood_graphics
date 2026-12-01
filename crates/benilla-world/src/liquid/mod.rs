@@ -31,6 +31,14 @@ use benilla_assets::materials::LiquidMaterial;
 use benilla_assets::AssetSet;
 
 mod drift;
+// MONKEY (water W2): far-side translucent units seen through Enhanced water.
+mod far_side;
+// MONKEY (water flow): the authored MCLQ current, for the shader and for CPU consumers.
+mod flow;
+pub use flow::{flow_chunk_of, ForeverFlowSource, LiquidFlowField};
+// MONKEY (floating leaves): leaves fall from trees over water and drift with the current.
+mod leaves;
+pub(crate) use leaves::leaf_tree_path;
 mod lod;
 // MONKEY (planar water): the High tier's mirrored view of the scene.
 mod mirror;
@@ -44,6 +52,16 @@ mod real_data;
 mod spatial;
 mod surface; // the against-real-client-files tests — they span both halves
 pub mod waves;
+// MONKEY (forever water): the live FFT wave layers of the enhanced water.
+// MONKEY (water W2): the FFT layers on the GPU, N by the water quality.
+mod fft_gpu;
+mod fft;
+// MONKEY (water W4-B): Forever's per-tile depth / shore field, baked from the terrain.
+mod shore;
+pub(crate) use shore::ShoreTileSource;
+// MONKEY (water W4-C): surface wakes, a ripple height field the Enhanced/High water reads.
+mod wake;
+pub(crate) use wake::WaterWakeSources;
 
 // The submodules are private: this list is everything the rest of the client may name.
 pub use query::{
@@ -98,6 +116,14 @@ impl Plugin for LiquidPlugin {
             .init_resource::<benilla_assets::WaterDepthImage>()
             .init_resource::<benilla_assets::WaterColourImage>()
             .init_resource::<benilla_assets::WaterMirrorImage>()
+            // MONKEY (forever water): the FFT wave layers and the painted foam masks.
+            .init_resource::<benilla_assets::WaterFftImage>()
+            .init_resource::<benilla_assets::WaterFoamImage>()
+            // MONKEY (water W4-B): the per-tile depth / shore maps (`shore`).
+            .init_resource::<benilla_assets::WaterShoreImage>()
+            // MONKEY (water W4-C): the surface-wake field and the frame's sources (`wake`).
+            .init_resource::<benilla_assets::WaterWakeImage>()
+            .init_resource::<WaterWakeSources>()
             .init_resource::<Underwater>()
             .init_resource::<SubmergedEye>()
             .init_resource::<WaterIndex>()
@@ -134,5 +160,7 @@ impl Plugin for LiquidPlugin {
         }
         drift::register(app);
         lod::register(app);
+        flow::register(app);
+        leaves::register(app);
     }
 }

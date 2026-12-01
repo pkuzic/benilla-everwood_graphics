@@ -831,6 +831,7 @@ mod tests {
             indices: vec![0, 1, 2, 1, 3, 2],
             sound_nibble: 0,
             material_id: None,
+            flow: Vec::new(),
             kind: LiquidKind::Still,
         }
     }

@@ -11,6 +11,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
 
+use super::flow::{LiquidFlowOcean, LiquidFlowSource, LiquidFlowTarget};
 use super::lod::LiquidLod;
 use super::query::{wet_footprint, FoamPatch, LiquidSource, WmoPool};
 use crate::collision::liquid_layers;
@@ -184,7 +185,22 @@ pub(crate) fn spawn_liquids<'a>(
                 .entity(*entities.last().expect("just pushed"))
                 // MONKEY (water LOD): High may swap this coarse water grid for a transient 4x
                 // near copy; magma/slime remain on their authored topology.
-                .insert((FoamPatch, LiquidLod::new(mesh_handle, lq)));
+                .insert((FoamPatch, LiquidLod::new(mesh_handle.clone(), lq)));
+            // MONKEY (water flow): water takes the authored current field (`liquid/flow.rs`).
+            commands
+                .entity(*entities.last().expect("just pushed"))
+                .insert(LiquidFlowTarget::new(&lq.positions, mesh_handle));
+            // MONKEY (forever flow): open sea drifts; its chunk joins the field's sea set.
+            if lq.kind == LiquidKind::Ocean {
+                commands
+                    .entity(*entities.last().expect("just pushed"))
+                    .insert(LiquidFlowOcean::new(&lq.positions));
+            }
+        }
+        if !lq.flow.is_empty() {
+            commands
+                .entity(*entities.last().expect("just pushed"))
+                .insert(LiquidFlowSource::new(&lq.positions, &lq.flow));
         }
         // The waterline for the camera sweep under `cameraWaterCollision`; nothing else queries it.
         if let Some(collider) = liquid_collider(lq) {
@@ -370,6 +386,15 @@ pub(super) fn setup_liquid(
     water_colour: Res<benilla_assets::WaterColourImage>,
     water_mirror: Res<benilla_assets::WaterMirrorImage>,
     water_quality: Res<benilla_assets::WaterQuality>,
+    // MONKEY (forever water): the FFT wave layers and the painted foam masks.
+    (water_fft, water_foam, water_shore, water_wake): (
+        Res<benilla_assets::WaterFftImage>,
+        Res<benilla_assets::WaterFoamImage>,
+        // MONKEY (water W4-B): the per-tile depth / shore maps (`liquid/shore.rs`).
+        Res<benilla_assets::WaterShoreImage>,
+        // MONKEY (water W4-C): the surface-wake field (`liquid/wake.rs`).
+        Res<benilla_assets::WaterWakeImage>,
+    ),
 ) {
     let (Some(_config), Some(mut world_assets)) = (config, world_assets) else {
         return; // no client data → no terrain, so no water either
@@ -491,6 +516,10 @@ pub(super) fn setup_liquid(
                     water_light: world_assets.shared_light.clone(),
                     scene_colour: water_colour.0.clone(),
                     mirror_colour: water_mirror.0.clone(),
+                    fft: water_fft.0.clone(),
+                    foam: water_foam.0.clone(),
+                    shore: water_shore.0.clone(),
+                    wake: water_wake.0.clone(),
                     light_buf: world_assets.shared_light.clone(),
                 },
             });
@@ -605,6 +634,7 @@ mod tests {
             indices: vec![0, 1, 2, 1, 3, 2],
             sound_nibble: 0,
             material_id: None,
+            flow: Vec::new(),
             kind: LiquidKind::Still,
         }
     }
