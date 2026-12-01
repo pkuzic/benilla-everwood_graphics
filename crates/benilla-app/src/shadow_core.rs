@@ -126,6 +126,10 @@ pub(crate) const MAX_SHADOW_RATE: u32 = 120;
 /// `worldShadows 0` / `characterShadows 0` are for.
 pub(crate) const CASTER_REACH_RANGE: std::ops::RangeInclusive<f32> = 0.25..=2.0;
 
+/// MONKEY (perf lane S1): the multiplier the rig actually applies is clamped to this outside
+/// `WOW_SHADOW_LEGACY=1`. The cvar keeps its 0.25..2 range so the legacy A/B can still reach 2.
+pub(crate) const MAX_EFFECTIVE_CASTER_REACH: f32 = 1.0;
+
 /// Snap a requested `shadowMapSize` onto [`SHADOW_MAP_SIZES`] — nearest in LOG space, so 1500 lands
 /// on 1024 and 3000 on 4096 (halfway in ratio, not in texels, is what "one step" means here).
 pub(crate) fn clamp_shadow_map_size(asked: u32) -> u32 {
@@ -154,32 +158,78 @@ pub(crate) fn clamp_shadow_map_size(asked: u32) -> u32 {
 #[derive(Default)]
 pub(crate) struct RebuildRate {
     last: Option<f32>,
+    /// MONKEY (perf lane S1): asks since the last grant (one ask per frame), for the budget arm.
+    frames_since: u32,
+    /// MONKEY (perf lane S1): smoothed cost of one rebuild in seconds, fed by
+    /// [`Self::record_cost`]. `0` (a lane that never reports, e.g. the world lane) = no budget arm.
+    cost: f32,
 }
+
+/// MONKEY (perf lane S1): the character rebuild's frame-time budget. The rate cap alone cannot help
+/// at low fps (19 fps is already below a 30 Hz cap, so every frame is due), so the gate also spreads
+/// a rebuild that costs more than this over several frames: a rebuild of `c` seconds is granted at
+/// most every `ceil(c / budget)` frames, so the AVERAGE spend per frame stays near the budget.
+pub(crate) const CHARACTER_REBUILD_BUDGET_SECS: f32 = 0.003;
+
+/// MONKEY (perf lane S1): the most frames the budget arm may hold one proxy. 4 frames is ~130 ms at
+/// 30 fps — a lag on a moving silhouette, never a frozen one.
+pub(crate) const MAX_BUDGET_HOLD_FRAMES: u32 = 4;
 
 impl RebuildRate {
     /// True when a rebuild is due at `now` (seconds since app start) for a cap of `rate` Hz; the
     /// timestamp is taken on the way out, so a `true` consumes the slot. The FIRST call is always
     /// due — a lane that has never built has nothing to show.
+    ///
+    /// MONKEY (perf lane S1): when the lane reports its rebuild cost ([`Self::record_cost`]) the
+    /// grant also waits for the budget's frame count (see [`CHARACTER_REBUILD_BUDGET_SECS`]), so the
+    /// cap is real at ANY fps. Call this exactly once per frame — it counts frames by asks.
     pub(crate) fn due(&mut self, now: f32, rate: u32) -> bool {
+        self.frames_since = self.frames_since.saturating_add(1);
         if rate == 0 {
-            self.last = Some(now);
+            self.grant(now);
             return true;
         }
         let interval = 1.0 / rate as f32;
         // `now < last` (a time reset) is treated as due rather than as a very long wait.
         let due = self
             .last
-            .is_none_or(|last| now - last >= interval || now < last);
+            .is_none_or(|last| now - last >= interval || now < last)
+            && (self.last.is_none() || self.frames_since >= self.budget_frames());
         if due {
-            self.last = Some(now);
+            self.grant(now);
         }
         due
+    }
+
+    fn grant(&mut self, now: f32) {
+        self.last = Some(now);
+        self.frames_since = 0;
+    }
+
+    /// MONKEY (perf lane S1): frames one rebuild must be spread over to stay inside the budget.
+    fn budget_frames(&self) -> u32 {
+        if self.cost <= CHARACTER_REBUILD_BUDGET_SECS {
+            return 1;
+        }
+        ((self.cost / CHARACTER_REBUILD_BUDGET_SECS).ceil() as u32).clamp(1, MAX_BUDGET_HOLD_FRAMES)
+    }
+
+    /// MONKEY (perf lane S1): report what the rebuild just granted cost (seconds). Smoothed half and
+    /// half, so one hitch does not hold the proxy for four frames and a steady cost is tracked fast.
+    pub(crate) fn record_cost(&mut self, secs: f32) {
+        let secs = secs.max(0.0);
+        self.cost = if self.cost <= 0.0 {
+            secs
+        } else {
+            0.5 * (self.cost + secs)
+        };
     }
 
     /// Forget the last rebuild, so the lane's next frame rebuilds immediately. Called when a lane
     /// tears its caster down — the mesh it was pacing no longer exists.
     pub(crate) fn reset(&mut self) {
         self.last = None;
+        self.frames_since = 0;
     }
 }
 
@@ -308,6 +358,135 @@ pub(crate) struct ShadowFrame {
     /// Reach for tall casters (doodads/WMO/static world) — carries the sun-dependent shadow reach.
     pub tall_reach: f32,
     pub material: Option<Handle<ShadowCasterMaterial>>,
+    /// MONKEY (perf lane S1): the view slice the one cascade resolves, for the character lane's
+    /// "does this unit's shadow land where it can be seen" admission.
+    pub footprint: ShadowFootprint,
+}
+
+// ---------------------------------------------------------------------------------------------
+// MONKEY (perf lane S1): character caster admission by where the SHADOW lands.
+// The old law admitted every creature whose anchor was inside a sphere of
+// `(shadowDistance + 16) x shadowCasterReach` around the camera: 432 yd at Ultra Max, i.e. all 310
+// units the server shows, each CPU-skinned on every rebuild (22 ms of main thread). The new law:
+//   1. sweep the unit's bound along the sun's travel to the ground and keep it only when that
+//      sweep meets the view slice the single cascade resolves (a cone, margin for drift/rotation),
+//   2. keep the nearest MAX_CHARACTER_CASTERS of those (the rest keep their blob oval),
+//   3. reuse the skinned vertices of a part whose pose + mesh did not change since the last build.
+// `WOW_SHADOW_LEGACY=1` restores the old law, reach, mesh path and gate for A/B.
+// ---------------------------------------------------------------------------------------------
+
+/// `WOW_SHADOW_LEGACY=1`: the pre-S1 character path (sphere admission, no cap, no skin reuse, no
+/// budget arm, reach multiplier up to 2, the main-and-render-world mesh rewritten in place).
+pub(crate) fn shadow_legacy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_SHADOW_LEGACY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// MONKEY (perf lane S1): `WOW_SHADOW_RWMESH=0` keeps the new path but writes the character proxy
+/// in place as a MAIN+RENDER world mesh again (the extract-clone path), to isolate item (d).
+pub(crate) fn shadow_render_world_mesh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| benilla_world::perf_switch::enabled("WOW_SHADOW_RWMESH"))
+}
+
+/// The nearest-N cap on character casters. **48**: the measured scene cost ~0.07 ms of skinning per
+/// unit (22.3 ms / 310), so 48 units is ~3.5 ms serial and ~1 ms on the 4-thread pool — inside the
+/// 3 ms budget with room for the mesh write. Visually 48 covers a full raid or a busy city square
+/// around the player; past that a 1.5 yd body is a few texels of a 2048 map over 200 yd, and the
+/// unit keeps its blob oval. `WOW_SHADOW_MAX_CASTERS=<n>` overrides (0 = no cap).
+pub(crate) const MAX_CHARACTER_CASTERS: usize = 48;
+
+pub(crate) fn max_character_casters() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("WOW_SHADOW_MAX_CASTERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_CHARACTER_CASTERS)
+    })
+}
+
+/// The tallest COMMON unit the sweep budgets for (yd): mounted players, ogres, most giants'
+/// bodies. A taller unit's head shadow may be clipped at the far edge only.
+const CREATURE_SHADOW_HEIGHT: f32 = 12.0;
+
+/// The unit's own horizontal half-size (yd) carried as margin around the swept bound.
+const CREATURE_BOUND_RADIUS: f32 = 3.0;
+
+/// Margin (yd) on the view slice: camera drift and rotation between rebuilds, terrain slope under
+/// the swept shadow. The same 16 yd the old reach carried as its rebuild margin.
+const FOOTPRINT_MARGIN: f32 = STATIC_REBUILD_STEP;
+
+/// Points sampled along the swept shadow (feet .. head shadow). With the 18° minimum sun the sweep
+/// is at most 12 / sin 18° ≈ 39 yd, so 5 samples are ≤ 10 yd apart — inside the margin.
+const SWEEP_SAMPLES: usize = 5;
+
+/// The view slice the single cascade resolves, as a cone (contains the frustum pyramid).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShadowFootprint {
+    /// Camera position.
+    pub origin: Vec3,
+    /// Camera forward (unit). `ZERO` = unknown → the test degrades to a sphere of `depth`.
+    pub forward: Vec3,
+    /// How deep the slice reaches (the `shadowDistance` resolve range, times the reach dial).
+    pub depth: f32,
+    /// Tangent of the half-DIAGONAL field of view (`tan(fovy/2) * sqrt(1 + aspect²)`).
+    pub tan_diag: f32,
+}
+
+impl ShadowFootprint {
+    /// Is `p` inside the slice grown by `margin` yd?
+    pub(crate) fn contains(&self, p: Vec3, margin: f32) -> bool {
+        let v = p - self.origin;
+        if self.forward == Vec3::ZERO {
+            return v.length_squared() <= (self.depth + margin).powi(2);
+        }
+        // Anything within the margin of the camera is in (rotation safety for the nearest units).
+        if v.length_squared() <= margin * margin {
+            return true;
+        }
+        let z = v.dot(self.forward);
+        if z < -margin || z > self.depth + margin {
+            return false;
+        }
+        let lateral = (v - self.forward * z).length();
+        lateral <= z.max(0.0) * self.tan_diag + margin
+    }
+}
+
+/// MONKEY (perf lane S1): does a unit standing at `anchor` throw a shadow that can land inside the
+/// footprint? The ground trace of a body `CREATURE_SHADOW_HEIGHT` tall under a sun travelling along
+/// `sun_travel` runs from the feet to `anchor + horizontal(travel) * H / drop`; it is sampled and
+/// each sample tested against the slice grown by the margin and the body's own radius.
+pub(crate) fn shadow_lands_in_footprint(
+    anchor: Vec3,
+    sun_travel: Vec3,
+    footprint: &ShadowFootprint,
+) -> bool {
+    let margin = FOOTPRINT_MARGIN + CREATURE_BOUND_RADIUS;
+    let down = (-sun_travel.y).max(MIN_SHADOW_SUN_ELEVATION.sin());
+    let horizontal = Vec3::new(sun_travel.x, 0.0, sun_travel.z);
+    let tip = horizontal * (CREATURE_SHADOW_HEIGHT / down);
+    (0..SWEEP_SAMPLES).any(|i| {
+        let t = i as f32 / (SWEEP_SAMPLES - 1) as f32;
+        footprint.contains(anchor + tip * t, margin)
+    })
+}
+
+/// MONKEY (perf lane S1): tangent of the half-diagonal fov for a perspective camera; a generous
+/// fallback (≈ 90° diagonal) for anything else.
+fn footprint_tan_diag(projection: Option<&Projection>) -> f32 {
+    match projection {
+        Some(Projection::Perspective(p)) => {
+            let aspect = if p.aspect_ratio.is_finite() && p.aspect_ratio > 0.0 {
+                p.aspect_ratio
+            } else {
+                16.0 / 9.0
+            };
+            (p.fov * 0.5).tan() * (1.0 + aspect * aspect).sqrt()
+        }
+        _ => 1.0,
+    }
 }
 
 /// The rig's own retained state — private to the core.
@@ -484,7 +663,7 @@ fn manage_rig(
         With<WorldCamera>,
     >,
     mut suns: Query<(&mut Transform, &mut DirectionalLight), With<ShadowSun>>,
-    cameras_for_position: Query<&GlobalTransform, With<WorldCamera>>,
+    cameras_for_position: Query<(&GlobalTransform, Option<&Projection>), With<WorldCamera>>,
 ) {
     let in_world = *state.get() == ClientState::InWorld;
     // The `shadowDistance` slider (already clamped by the cvar). Publish it to benilla-world every
@@ -616,11 +795,14 @@ fn manage_rig(
         }
     }
 
-    let light_position = cameras_for_position
-        .iter()
-        .next()
-        .map(GlobalTransform::translation)
+    let camera = cameras_for_position.iter().next();
+    let light_position = camera
+        .map(|(global, _)| global.translation())
         .unwrap_or(Vec3::ZERO);
+    let camera_forward = camera
+        .map(|(global, _)| global.forward().as_vec3())
+        .unwrap_or(Vec3::ZERO);
+    let tan_diag = footprint_tan_diag(camera.and_then(|(_, projection)| projection));
 
     // MONKEY (moon shadows): request/acknowledge rather than assuming the clock is continuous.
     // The published weight stays zero across the write and its propagation frame, including a
@@ -635,11 +817,25 @@ fn manage_rig(
     // the reach law rather than inside it — the law's terms (resolve range, rebuild margin, the
     // sun-elevation extension) each mean something, and a dial that rewrote one of them would
     // change what the others compensate for. A flat multiplier is honestly just "collect less".
+    // MONKEY (perf lane S1): past 1 the dial only collected casters whose shadow lands OUTSIDE the
+    // resolved slice (the reach law already carries the sun extension and the drift margin), so it
+    // is clamped to 1; `WOW_SHADOW_LEGACY=1` keeps the old 2x top for A/B.
+    let reach_top = if shadow_legacy() {
+        *CASTER_REACH_RANGE.end()
+    } else {
+        MAX_EFFECTIVE_CASTER_REACH
+    };
     let reach_scale = video
         .shadow_caster_reach
-        .clamp(*CASTER_REACH_RANGE.start(), *CASTER_REACH_RANGE.end());
+        .clamp(*CASTER_REACH_RANGE.start(), reach_top);
     let entity_reach = (distance + STATIC_REBUILD_STEP) * reach_scale;
     let tall_reach = static_collection_reach(sun_direction, distance) * reach_scale;
+    let footprint = ShadowFootprint {
+        origin: light_position,
+        forward: camera_forward,
+        depth: distance * reach_scale,
+        tan_diag,
+    };
 
     if let Some(sun) = rig.sun {
         // Only the rotation matters; QUANTISED to hold the cascade texel snap (see SUN_SNAP_RADIANS).
@@ -662,6 +858,7 @@ fn manage_rig(
     frame.sun_direction = sun_direction;
     frame.entity_reach = entity_reach;
     frame.tall_reach = tall_reach;
+    frame.footprint = footprint;
     frame.material = rig.material.clone();
 }
 
@@ -854,6 +1051,7 @@ pub(crate) fn collect_entity_geometry(
                     len,
                     palette,
                     xf,
+                    reuse: None,
                 });
                 let before = indices.len();
                 append_triangles(&pick.0.indices, len as u32, base, indices);
@@ -1083,12 +1281,19 @@ struct SkinJob<'a> {
     /// Index into the per-call palette store for a rig part; `None` for a static part.
     palette: Option<usize>,
     xf: Option<GlobalTransform>,
+    /// MONKEY (perf lane S1): the part's vertices from the last build when its pose key matched —
+    /// copied instead of re-skinned. Always `None` on the legacy / world-lane path.
+    reuse: Option<&'a [[f32; 3]]>,
 }
 
 /// Skin or transform one job's vertices into its slice: the same arithmetic as [`append_skinned`]
 /// and the static `transform_point` path, in the same order.
 fn fill_skin_job(job: &SkinJob, palettes: &[Vec<Mat4>], out: &mut [[f32; 3]]) {
     let pick = job.pick;
+    if let Some(reuse) = job.reuse.filter(|r| r.len() == out.len()) {
+        out.copy_from_slice(reuse);
+        return;
+    }
     if let Some(pi) = job.palette {
         let palette = &palettes[pi];
         for (index, position) in pick.0.positions.iter().enumerate() {
@@ -1156,6 +1361,324 @@ fn run_skin_jobs(jobs: &[SkinJob], palettes: &[Vec<Mat4>], out: &mut [[f32; 3]])
             });
         }
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// MONKEY (perf lane S1): the character lane's gather — shadow-footprint admission,
+// nearest-N cap and per-part skin reuse. The vertex arithmetic is `fill_skin_job`'s, unchanged.
+// ---------------------------------------------------------------------------------------------
+
+/// One part's vertices from the last character build and the pose key they were skinned under.
+struct CachedSkin {
+    key: u64,
+    positions: Vec<[f32; 3]>,
+    /// The build generation that last used this entry; anything older is evicted.
+    seen: u32,
+}
+
+/// MONKEY (perf lane S1): the character lane's skin reuse store, keyed by part entity. An entry is
+/// reused only when its key — mesh identity + vertex count + the exact bits of the part's world
+/// skinning palette (or world transform for an unrigged part) — is unchanged, so a standing,
+/// non-animating unit is copied, and anything that moved or animated is skinned fresh.
+#[derive(Default)]
+pub(crate) struct CasterSkinCache {
+    parts: bevy::ecs::entity::EntityHashMap<CachedSkin>,
+    generation: u32,
+}
+
+impl CasterSkinCache {
+    /// Drop every entry (the lane tore its caster down).
+    pub(crate) fn clear(&mut self) {
+        self.parts.clear();
+    }
+}
+
+/// What one character build did, for the trace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CharacterBuild {
+    pub admitted: u32,
+    pub rejected: u32,
+    /// Admitted by the footprint but past the nearest-N cutoff (they keep their blob).
+    pub capped: u32,
+    /// Parts copied from the skin cache.
+    pub reused: u32,
+    /// Parts skinned fresh.
+    pub skinned: u32,
+}
+
+/// What the nearest-N cap counts: one rig (a unit, a mount) or one unrigged part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CasterGroup {
+    Rig(u16),
+    Part(Entity),
+}
+
+/// FNV-1a over 64-bit words, the same mix [`GeometryKey`] uses.
+fn fnv_words(words: impl IntoIterator<Item = u64>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The exact bits of a world skinning palette: equal only for a bit-identical pose AND placement.
+pub(crate) fn palette_pose_hash(palette: &[Mat4]) -> u64 {
+    fnv_words(
+        palette
+            .iter()
+            .flat_map(|m| m.to_cols_array())
+            .map(|c| u64::from(c.to_bits())),
+    )
+}
+
+/// The exact bits of an unrigged part's world transform.
+pub(crate) fn transform_pose_hash(xf: &GlobalTransform) -> u64 {
+    fnv_words(
+        xf.affine()
+            .to_cols_array()
+            .into_iter()
+            .map(|c| u64::from(c.to_bits())),
+    )
+}
+
+/// MONKEY (perf lane S1): the skin cache key of one part — which mesh (the `PickMesh` data's
+/// identity), how many vertices, and its pose hash. The ENTITY is the cache's map key, so two units
+/// sharing a mesh and pose never share an entry.
+pub(crate) fn skin_cache_key(mesh: usize, len: usize, pose: u64) -> u64 {
+    fnv_words([mesh as u64, len as u64, pose])
+}
+
+/// Slack (yd) past the N-th unit's distance: unrigged attachments (weapons, shoulders) sit a little
+/// off their unit's anchor and must not be cut while their unit casts.
+const NEAREST_SLACK: f32 = 2.0;
+
+/// MONKEY (perf lane S1): the squared-distance cutoff that keeps the nearest `n` of `dists`
+/// (squared distances). `INFINITY` when there is no cap (`n == 0`) or no more than `n` candidates.
+pub(crate) fn nearest_cutoff(dists: &mut [f32], n: usize) -> f32 {
+    if n == 0 || dists.len() <= n {
+        return f32::INFINITY;
+    }
+    let (_, nth, _) = dists.select_nth_unstable_by(n - 1, f32::total_cmp);
+    (nth.max(0.0).sqrt() + NEAREST_SLACK).powi(2)
+}
+
+/// MONKEY (perf lane S1): the character admission law — kind and content visibility as
+/// [`admit_part`], then the shadow-footprint test instead of the reach sphere. On `Admitted`, also
+/// the part's cap group and squared distance from the camera.
+#[allow(clippy::too_many_arguments)]
+fn admit_character_part(
+    entity: Entity,
+    part: &ModelPart,
+    global: Option<&GlobalTransform>,
+    rig_part: Option<&RigPart>,
+    occluder: &ShadowOccluder,
+    rigs: &Query<&RigSkin>,
+    palettes: &RigPalettes,
+    sun_travel: Vec3,
+    footprint: &ShadowFootprint,
+) -> (Admit, Option<(CasterGroup, f32)>) {
+    if !casts_realtime_shadow(part.kind, part.blend, true, false) {
+        return (Admit::Skip, None);
+    }
+    if !occluder.0 {
+        return (Admit::Rejected, None);
+    }
+    let rig = rig_part.and_then(|rig_part| rigs.get(rig_part.0).ok());
+    let anchor = global
+        .map(GlobalTransform::translation)
+        .or_else(|| rig.and_then(|rig| palettes.slot_origin(rig.slot)));
+    let Some(anchor) = anchor else {
+        return (Admit::Skip, None);
+    };
+    if !shadow_lands_in_footprint(anchor, sun_travel, footprint) {
+        return (Admit::Skip, None);
+    }
+    let group = match rig {
+        Some(rig) => CasterGroup::Rig(rig.slot),
+        None => CasterGroup::Part(entity),
+    };
+    (
+        Admit::Admitted,
+        Some((group, anchor.distance_squared(footprint.origin))),
+    )
+}
+
+/// MONKEY (perf lane S1): the character lane's gather. Two passes over the parts: the first runs
+/// the footprint admission and finds the nearest-`max_casters` rigs' distance cutoff, the second
+/// builds exactly like [`collect_entity_geometry`]'s fast path, but copies a part's last vertices
+/// when its skin key is unchanged. `built_parts` gets every part that appended triangles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_character_geometry(
+    parts: &Query<
+        (
+            Entity,
+            &PickMesh,
+            &ModelPart,
+            Option<&GlobalTransform>,
+            Option<&RigPart>,
+            &ShadowOccluder,
+            Option<&MeshMaterial3d<WowModelMaterial>>,
+            Option<&bevy::camera::primitives::Aabb>,
+        ),
+        Without<BillboardCard>,
+    >,
+    rigs: &Query<&RigSkin>,
+    palettes: &RigPalettes,
+    sun_travel: Vec3,
+    footprint: &ShadowFootprint,
+    max_casters: usize,
+    cache: &mut CasterSkinCache,
+    positions: &mut Vec<[f32; 3]>,
+    indices: &mut Vec<u32>,
+    built_parts: &mut EntityHashSet,
+) -> CharacterBuild {
+    let mut stats = CharacterBuild::default();
+
+    // Pass 1: who may cast, and the nearest-N cutoff over RIGS (units). Unrigged parts are not
+    // counted — they ride on a unit and pass if they are as near as the N-th unit (+ slack).
+    let mut rig_dist: std::collections::HashMap<CasterGroup, f32> =
+        std::collections::HashMap::new();
+    for (entity, _pick, part, global, rig_part, occluder, _material, _aabb) in parts.iter() {
+        match admit_character_part(
+            entity, part, global, rig_part, occluder, rigs, palettes, sun_travel, footprint,
+        ) {
+            (Admit::Admitted, Some((group @ CasterGroup::Rig(_), d2))) => {
+                let best = rig_dist.entry(group).or_insert(d2);
+                *best = best.min(d2);
+            }
+            (Admit::Rejected, _) => stats.rejected += 1,
+            _ => {}
+        }
+    }
+    let mut dists: Vec<f32> = rig_dist.into_values().collect();
+    let cutoff = nearest_cutoff(&mut dists, max_casters);
+
+    // Pass 2: build.
+    cache.generation = cache.generation.wrapping_add(1);
+    let generation = cache.generation;
+    let skin_start = positions.len();
+    let mut skin_total = 0usize;
+    let mut jobs: Vec<SkinJob> = Vec::new();
+    // (entity, key, offset into the skin range, len, reused)
+    let mut metas: Vec<(Entity, u64, usize, usize, bool)> = Vec::new();
+    let mut palette_slots: Vec<(u16, Option<usize>)> = Vec::new();
+    let mut palette_store: Vec<Vec<Mat4>> = Vec::new();
+    let mut palette_hashes: Vec<u64> = Vec::new();
+    for (entity, pick, part, global, rig_part, occluder, _material, _aabb) in parts.iter() {
+        let (Admit::Admitted, Some((_, d2))) = admit_character_part(
+            entity, part, global, rig_part, occluder, rigs, palettes, sun_travel, footprint,
+        ) else {
+            continue;
+        };
+        if d2 > cutoff {
+            stats.capped += 1;
+            continue;
+        }
+        stats.admitted += 1;
+        let (len, palette, xf, pose) = if let Some(rig_part) = rig_part {
+            match rigs.get(rig_part.0) {
+                Ok(rig) => {
+                    let slot = rig.slot;
+                    let idx = match palette_slots.iter().find(|(s, _)| *s == slot) {
+                        Some((_, idx)) => *idx,
+                        None => {
+                            let idx = palettes
+                                .world_palette(slot, rig.bones() as usize)
+                                .map(|pal| {
+                                    palette_hashes.push(palette_pose_hash(&pal));
+                                    palette_store.push(pal);
+                                    palette_store.len() - 1
+                                });
+                            palette_slots.push((slot, idx));
+                            idx
+                        }
+                    };
+                    match idx {
+                        Some(i) => (pick.0.positions.len(), Some(i), None, palette_hashes[i]),
+                        None => (0, None, None, 0),
+                    }
+                }
+                Err(_) => (0, None, None, 0),
+            }
+        } else if let Some(global) = global {
+            (
+                pick.0.positions.len(),
+                None,
+                Some(*global),
+                transform_pose_hash(global),
+            )
+        } else {
+            (0, None, None, 0)
+        };
+        if len == 0 {
+            continue;
+        }
+        let offset = skin_total;
+        let base = (skin_start + offset) as u32;
+        skin_total += len;
+        let key = skin_cache_key(std::sync::Arc::as_ptr(&pick.0) as usize, len, pose);
+        let reuse = cache
+            .parts
+            .get(&entity)
+            .filter(|cached| cached.key == key && cached.positions.len() == len)
+            .map(|cached| cached.positions.as_slice());
+        metas.push((entity, key, offset, len, reuse.is_some()));
+        jobs.push(SkinJob {
+            pick,
+            len,
+            palette,
+            xf,
+            reuse,
+        });
+        let before = indices.len();
+        append_triangles(&pick.0.indices, len as u32, base, indices);
+        if indices.len() > before {
+            built_parts.insert(entity);
+        }
+    }
+    positions.resize(skin_start + skin_total, [0.0; 3]);
+    run_skin_jobs(&jobs, &palette_store, &mut positions[skin_start..]);
+    drop(jobs);
+
+    // Refresh the cache: touch the reused, store the fresh, evict what this build did not use.
+    for (entity, key, offset, len, reused) in metas {
+        if reused {
+            stats.reused += 1;
+            if let Some(cached) = cache.parts.get_mut(&entity) {
+                cached.seen = generation;
+            }
+            continue;
+        }
+        stats.skinned += 1;
+        let fresh = &positions[skin_start + offset..skin_start + offset + len];
+        let cached = cache.parts.entry(entity).or_insert_with(|| CachedSkin {
+            key,
+            positions: Vec::new(),
+            seen: generation,
+        });
+        cached.key = key;
+        cached.seen = generation;
+        cached.positions.clear();
+        cached.positions.extend_from_slice(fresh);
+    }
+    cache.parts.retain(|_, cached| cached.seen == generation);
+    stats
+}
+
+/// MONKEY (perf lane S1, item d): a character proxy mesh for the RENDER WORLD only. Extraction then
+/// MOVES its buffers to the render world (`take_gpu_data`) instead of cloning them, and the main
+/// world keeps no copy. Such a mesh can never be edited in place after extraction, so the lane
+/// replaces the whole asset each rebuild (`Assets::insert` on the same handle) and never calls
+/// [`take_mesh_buffers`] on it.
+pub(crate) fn render_world_shadow_mesh(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Mesh {
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
 }
 
 /// The per-frame entity caster's admit law. CHARACTERS (creatures/players/mounts) are opaque +
@@ -1484,5 +2007,140 @@ mod farres_key_tests {
         assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (2, 0x200, at(2.5))]), "moved");
         assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (2, 0x200, None)]), "lost its transform");
         assert_ne!(key(&[]), key(&base[..1]), "empty differs from one part");
+    }
+}
+
+// MONKEY (perf lane S1): footprint admission, nearest-N, skin key, budget arm.
+#[cfg(test)]
+mod s1_shadow_tests {
+    use super::{
+        nearest_cutoff, palette_pose_hash, shadow_lands_in_footprint, shadow_sun_travel,
+        skin_cache_key, RebuildRate, ShadowFootprint, CHARACTER_REBUILD_BUDGET_SECS,
+        MAX_BUDGET_HOLD_FRAMES,
+    };
+    use bevy::prelude::{Mat4, Vec3};
+
+    /// A 200 yd Ultra Max slice looking down +X from the origin, 45° fovy at 16:9.
+    fn ultra_slice() -> ShadowFootprint {
+        ShadowFootprint {
+            origin: Vec3::ZERO,
+            forward: Vec3::X,
+            depth: 200.0,
+            tan_diag: (std::f32::consts::FRAC_PI_8).tan() * (1.0 + (16.0f32 / 9.0).powi(2)).sqrt(),
+        }
+    }
+
+    /// Noon-ish sun travelling down and toward +Z.
+    fn sun() -> Vec3 {
+        shadow_sun_travel(Vec3::new(0.0, 1.0, -0.8).normalize())
+    }
+
+    #[test]
+    fn units_in_view_cast_and_units_behind_or_past_the_slice_do_not() {
+        let fp = ultra_slice();
+        // In front, near and far inside the slice.
+        assert!(shadow_lands_in_footprint(Vec3::new(5.0, 0.0, 0.0), sun(), &fp));
+        assert!(shadow_lands_in_footprint(Vec3::new(190.0, 0.0, 20.0), sun(), &fp));
+        // Right beside / just behind the camera: inside the rotation margin.
+        assert!(shadow_lands_in_footprint(Vec3::new(-8.0, 0.0, 0.0), sun(), &fp));
+        // Far behind the camera: its shadow can never be on screen.
+        assert!(!shadow_lands_in_footprint(Vec3::new(-150.0, 0.0, 0.0), sun(), &fp));
+        // Past the resolve range (200 + margin): dropped even though the old 432 yd sphere took it.
+        assert!(!shadow_lands_in_footprint(Vec3::new(300.0, 0.0, 0.0), sun(), &fp));
+        // Far off to the side, outside the cone.
+        assert!(!shadow_lands_in_footprint(Vec3::new(50.0, 0.0, 150.0), sun(), &fp));
+    }
+
+    #[test]
+    fn a_unit_outside_the_slice_casts_when_its_shadow_falls_into_it() {
+        let fp = ShadowFootprint {
+            origin: Vec3::ZERO,
+            forward: Vec3::Z,
+            depth: 80.0,
+            tan_diag: 0.3,
+        };
+        // A low (18°) sun travelling toward +X: the shadow runs ~37 yd toward +X along the ground.
+        let low = shadow_sun_travel(Vec3::new(-1.0, 0.0, 0.0));
+        // Body 40 yd to the -X side at z 60: the cone's half-width there is 18 + 19 margin = 37,
+        // so the feet are out, but the shadow swept ~37 yd toward +X (to x ≈ -3) lands inside.
+        let anchor = Vec3::new(-40.0, 0.0, 60.0);
+        assert!(!fp.contains(anchor, 19.0), "the body itself is outside");
+        assert!(shadow_lands_in_footprint(anchor, low, &fp), "its shadow is inside");
+        // The same body with the sun travelling AWAY from the slice: out.
+        let away = shadow_sun_travel(Vec3::new(1.0, 0.0, 0.0));
+        assert!(!shadow_lands_in_footprint(anchor, away, &fp));
+    }
+
+    #[test]
+    fn an_unknown_camera_forward_degrades_to_a_sphere() {
+        let fp = ShadowFootprint {
+            origin: Vec3::ZERO,
+            forward: Vec3::ZERO,
+            depth: 80.0,
+            tan_diag: 1.0,
+        };
+        assert!(shadow_lands_in_footprint(Vec3::new(-90.0, 0.0, 0.0), sun(), &fp));
+        assert!(!shadow_lands_in_footprint(Vec3::new(-200.0, 0.0, 0.0), sun(), &fp));
+    }
+
+    #[test]
+    fn the_nearest_cutoff_keeps_exactly_the_nearest_n_plus_slack() {
+        let mut d: Vec<f32> = [50.0f32, 10.0, 30.0, 20.0, 40.0].iter().map(|x| x * x).collect();
+        assert_eq!(nearest_cutoff(&mut d.clone(), 0), f32::INFINITY, "0 = no cap");
+        assert_eq!(nearest_cutoff(&mut d.clone(), 5), f32::INFINITY, "not over the cap");
+        let cut = nearest_cutoff(&mut d, 3);
+        assert!((cut.sqrt() - 32.0).abs() < 1e-3, "3rd nearest (30) + 2 yd slack, got {}", cut.sqrt());
+        let kept = [50.0f32, 10.0, 30.0, 20.0, 40.0].iter().filter(|x| *x * *x <= cut).count();
+        assert_eq!(kept, 3);
+    }
+
+    #[test]
+    fn the_skin_cache_key_changes_with_pose_mesh_and_count_only() {
+        let a = vec![Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)); 4];
+        let mut b = a.clone();
+        assert_eq!(palette_pose_hash(&a), palette_pose_hash(&b), "same pose bits");
+        let k = skin_cache_key(0x100, 300, palette_pose_hash(&a));
+        assert_eq!(k, skin_cache_key(0x100, 300, palette_pose_hash(&b)));
+        // One bone moved by one ulp-ish step: a different pose, so re-skin.
+        b[2] = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.000_001));
+        assert_ne!(k, skin_cache_key(0x100, 300, palette_pose_hash(&b)), "posed");
+        assert_ne!(k, skin_cache_key(0x200, 300, palette_pose_hash(&a)), "other mesh");
+        assert_ne!(k, skin_cache_key(0x100, 301, palette_pose_hash(&a)), "other count");
+        // A bone count change (a palette truncated) is a different pose too.
+        assert_ne!(palette_pose_hash(&a), palette_pose_hash(&a[..3]));
+    }
+
+    #[test]
+    fn the_budget_arm_spreads_an_expensive_rebuild_and_never_holds_past_the_cap() {
+        let dt = 1.0 / 19.0; // the measured Ultra Max frame rate
+        // No cost reported (the world lane): the old law — at 19 fps every frame is due.
+        let mut gate = RebuildRate::default();
+        for f in 0..6 {
+            assert!(gate.due(f as f32 * dt, 30), "frame {f}");
+        }
+        // A cheap rebuild (inside the budget) changes nothing.
+        let mut gate = RebuildRate::default();
+        gate.record_cost(CHARACTER_REBUILD_BUDGET_SECS * 0.5);
+        for f in 0..6 {
+            assert!(gate.due(f as f32 * dt, 30), "cheap frame {f}");
+        }
+        // An 8.5 ms rebuild against a 3 ms budget: granted every 3rd frame.
+        let mut gate = RebuildRate::default();
+        assert!(gate.due(0.0, 30), "first call is always due");
+        gate.record_cost(0.0085);
+        let granted: Vec<bool> = (1..=6).map(|f| gate.due(f as f32 * dt, 30)).collect();
+        assert_eq!(granted, [false, false, true, false, false, true]);
+        // A pathological 100 ms rebuild is held at most MAX_BUDGET_HOLD_FRAMES.
+        let mut gate = RebuildRate::default();
+        assert!(gate.due(0.0, 30));
+        gate.record_cost(0.1);
+        let n = MAX_BUDGET_HOLD_FRAMES as usize;
+        let granted: Vec<bool> = (1..=n).map(|f| gate.due(f as f32 * dt, 30)).collect();
+        assert!(granted[..n - 1].iter().all(|g| !g) && granted[n - 1]);
+        // rate 0 stays the every-frame escape hatch even with a cost recorded.
+        assert!(gate.due(10.0, 0) && gate.due(10.001, 0));
+        // A reset re-arms immediately whatever the cost.
+        gate.reset();
+        assert!(gate.due(11.0, 30));
     }
 }

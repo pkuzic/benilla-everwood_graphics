@@ -17,8 +17,10 @@ use benilla_world::model_render::{ModelPart, ShadowOccluder};
 use benilla_world::rig_palette::{RigPalettes, RigPart, RigSkin};
 
 use crate::shadow_core::{
-    collect_entity_geometry, empty_shadow_mesh, restore_mesh_buffers, shadow_trace,
-    spawn_solid_caster, take_mesh_buffers, RebuildRate, ShadowDemand, ShadowFrame, ShadowSet,
+    collect_character_geometry, collect_entity_geometry, empty_shadow_mesh,
+    max_character_casters, render_world_shadow_mesh, restore_mesh_buffers, shadow_legacy,
+    shadow_render_world_mesh, shadow_trace, spawn_solid_caster, take_mesh_buffers,
+    CasterSkinCache, RebuildRate, ShadowDemand, ShadowFrame, ShadowSet,
 };
 use crate::video::VideoConfig;
 
@@ -48,6 +50,10 @@ struct CharacterLane {
     /// MONKEY (sun shadow perf): the `characterShadowRate` cadence gate — see the rebuild comment
     /// in [`collect_character_shadows`].
     rate: RebuildRate,
+    /// MONKEY (perf lane S1): per-part skin reuse across rebuilds (new path only).
+    skin_cache: CasterSkinCache,
+    /// MONKEY (perf lane S1): the new path's trace change detector: (tris, admitted, capped).
+    traced_s1: (u32, u32, u32),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,6 +99,7 @@ fn collect_character_shadows(
         }
         // The mesh this gate was pacing is gone — re-arm so a re-enable builds on its first frame.
         lane.rate.reset();
+        lane.skin_cache.clear();
         return;
     }
     // MONKEY (moon shadows): keep the cache but suspend CPU skin/re-upload on feature-off nights.
@@ -132,6 +139,55 @@ fn collect_character_shadows(
         .rate
         .due(time.elapsed_secs(), video.character_shadow_rate)
     {
+        return;
+    }
+    // MONKEY (perf lane S1): footprint admission + nearest-N cap + skin reuse + the
+    // budget arm of the gate + a render-world-only proxy. `WOW_SHADOW_LEGACY=1` = the path below.
+    if !shadow_legacy() {
+        let Some(handle) = lane.mesh.clone() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let lane = &mut *lane;
+        let mut built_parts = EntityHashSet::default();
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let build = collect_character_geometry(
+            &parts,
+            &rigs,
+            &palettes,
+            frame.sun_direction,
+            &frame.footprint,
+            max_character_casters(),
+            &mut lane.skin_cache,
+            &mut positions,
+            &mut indices,
+            &mut built_parts,
+        );
+        ready.0.clear();
+        for part in built_parts {
+            ready.0.insert(part);
+            ready.0.extend(parents.iter_ancestors(part));
+        }
+        let tris = (indices.len() / 3) as u32;
+        if shadow_render_world_mesh() {
+            // Replace the asset whole: a RENDER_WORLD mesh is moved, not cloned, by extraction.
+            let _ = meshes.insert(handle.id(), render_world_shadow_mesh(positions, indices));
+        } else if let Some(mesh) = meshes.get_mut(&handle) {
+            let _ = take_mesh_buffers(mesh);
+            restore_mesh_buffers(mesh, positions, indices);
+        }
+        lane.rate.record_cost(started.elapsed().as_secs_f32());
+        if shadow_trace() {
+            let now = (tris, build.admitted, build.capped);
+            if lane.traced_s1 != now {
+                info!(
+                    "shadow-trace: character {} tris | admitted {} / capped {} / rejected {} | skin reused {} / fresh {} (was {:?})",
+                    tris, build.admitted, build.capped, build.rejected, build.reused, build.skinned, lane.traced_s1
+                );
+                lane.traced_s1 = now;
+            }
+        }
         return;
     }
     if let Some(handle) = lane.mesh.clone() {

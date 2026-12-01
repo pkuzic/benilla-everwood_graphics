@@ -922,7 +922,7 @@ pub(crate) const REGISTERED: &[Registered] = &[
     ours(
         "shadowCasterReach",
         "1",
-        "benilla's own: multiplier on the shadow caster-collection reach, 0.25..2 (1 = unchanged)",
+        "benilla's own: multiplier on the shadow caster-collection reach, 0.25..2 (1 = unchanged; applied at most 1 unless WOW_SHADOW_LEGACY=1)",
     ),
     // MONKEY (moon shadows): how dark a MOON-shadowed fragment is allowed to get at night — the
     // dial over the night lane's own shadow term (`benilla_world::lighting::MoonShadowStrength`,
