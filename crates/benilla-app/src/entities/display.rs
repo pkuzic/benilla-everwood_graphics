@@ -24,6 +24,17 @@ pub(crate) enum ModelHandle {
     None,
 }
 
+impl ModelHandle {
+    /// Whether the model's file failed to load, so it never builds.
+    pub(crate) fn failed(&self, server: &AssetServer) -> bool {
+        match self {
+            Self::M2(h) => server.load_state(h).is_failed(),
+            Self::Wmo(h) => server.load_state(h).is_failed(),
+            Self::None => false,
+        }
+    }
+}
+
 /// One spawn part of a display model: a submesh's render forms and built materials.
 #[derive(Clone)]
 pub(super) struct EntityPart {
@@ -616,7 +627,8 @@ mod tests {
             })
         };
         let mut got = None;
-        for _ in 0..3000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
             app.update();
             if let (Some(a), Some(b)) = (shape(&app, &handle), shape(&app, &cube)) {
                 got = Some((a, b));
