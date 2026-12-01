@@ -28,6 +28,60 @@ const ATTACH_BUDGET: Duration = Duration::from_millis(2);
 /// nothing behind the cover is worth a frame, and the cover waits on this queue.
 const ATTACH_BUDGET_UNPACED: Duration = Duration::from_millis(8);
 
+/// MONKEY (loadfix): the loading screen, `presentable()` and the settle hold wait only
+/// for pending colliders within this many yards (horizontal) of the view focus; the far ones keep
+/// building and attaching after the cover clears, as they do while walking. `WOW_COLLIDER_GATE_YD=N`
+/// overrides; `0` or `all` waits for every collider (the old behaviour).
+const GATE_RADIUS_YD: f32 = 200.0;
+
+/// Parses `WOW_COLLIDER_GATE_YD`: `None` = no radius (gate on all), else the radius in yards.
+fn parse_gate_radius(v: Option<&str>) -> Option<f32> {
+    match v.map(str::trim) {
+        None | Some("") => Some(GATE_RADIUS_YD),
+        Some(t) if t.eq_ignore_ascii_case("all") => None,
+        Some(t) => match t.parse::<f32>() {
+            Ok(n) if n > 0.0 && n.is_finite() => Some(n),
+            Ok(_) => None,
+            Err(_) => Some(GATE_RADIUS_YD),
+        },
+    }
+}
+
+fn gate_radius() -> Option<f32> {
+    static R: OnceLock<Option<f32>> = OnceLock::new();
+    *R.get_or_init(|| parse_gate_radius(std::env::var("WOW_COLLIDER_GATE_YD").ok().as_deref()))
+}
+
+/// The horizontal bounds `[min_x, min_z, max_x, max_z]` of world-space vertices; `None` if empty.
+fn xz_bounds(verts: &[Vec3]) -> Option<[f32; 4]> {
+    let first = verts.first()?;
+    let mut b = [first.x, first.z, first.x, first.z];
+    for v in verts {
+        b[0] = b[0].min(v.x);
+        b[1] = b[1].min(v.z);
+        b[2] = b[2].max(v.x);
+        b[3] = b[3].max(v.z);
+    }
+    Some(b)
+}
+
+/// Squared horizontal distance from `focus` (bevy space) to the bounds; 0 inside them.
+fn bounds_d2(b: &[f32; 4], focus: Vec3) -> f32 {
+    let dx = (b[0] - focus.x).max(0.0).max(focus.x - b[2]);
+    let dz = (b[1] - focus.z).max(0.0).max(focus.z - b[3]);
+    dx * dx + dz * dz
+}
+
+/// Whether a pending collider with horizontal `bounds` gates the load around `focus` (bevy space;
+/// `None` = no known focus, so everything gates). Unknown bounds always gate: never clear early
+/// on geometry whose place is not known. A huge building whose bounds hold the focus gates.
+fn gates_load(bounds: Option<&[f32; 4]>, focus: Option<Vec3>, radius: Option<f32>) -> bool {
+    let (Some(r), Some(f), Some(b)) = (radius, focus, bounds) else {
+        return true;
+    };
+    bounds_d2(b, f) <= r * r
+}
+
 /// `WOW_COLLIDER_POOL=0` is the whole old path: builds on bevy's shared async compute pool and the
 /// 2 ms attach budget under the cover too, as before colliderload.
 fn own_pool_enabled() -> bool {
@@ -144,6 +198,11 @@ pub struct PendingCollider {
     static_body: bool,
     /// When the build was queued, for the loading log's oldest-build age.
     since: Instant,
+    /// MONKEY (loadfix): the hull's horizontal bounds in bevy world space
+    /// `[min_x, min_z, max_x, max_z]`, for the near-focus load gate. `None` = unknown (a hull in
+    /// a parent's local space, a custom task): it always gates. Hull vertices are baked in world
+    /// space, so the entity's own transform says nothing about where the hull is.
+    bounds: Option<[f32; 4]>,
 }
 
 impl PendingCollider {
@@ -155,7 +214,22 @@ impl PendingCollider {
             layers,
             static_body,
             since: Instant::now(),
+            bounds: None,
         }
+    }
+
+    /// MONKEY (loadfix): [`Self::new`] on [`build_collider_task`], keeping the
+    /// hull's horizontal bounds (world-space vertices only) for the near-focus load gate.
+    pub fn build(
+        verts: Vec<Vec3>,
+        tris: Vec<[u32; 3]>,
+        layers: Option<CollisionLayers>,
+        static_body: bool,
+    ) -> Self {
+        let bounds = xz_bounds(&verts);
+        let mut pc = Self::new(build_collider_task(verts, tris), layers, static_body);
+        pc.bounds = bounds;
+        pc
     }
 
     /// An already-built collider, so a test stages a burst without a thread pool.
@@ -171,6 +245,7 @@ impl PendingCollider {
             layers,
             static_body,
             since: Instant::now(),
+            bounds: None,
         }
     }
 }
@@ -192,12 +267,19 @@ pub(super) fn finish_colliders(
     // thousands); the rest stay queued for the next frame.
     const READY_SCAN_CAP: usize = 2048;
     let t0 = Instant::now();
-    let mut ready: Vec<Entity> = Vec::new();
+    let focus = world
+        .get_resource::<crate::terrain_stream::ViewFocus>()
+        .and_then(|f| f.known_pos())
+        .map(wow_to_bevy);
+    let radius = gate_radius();
+    let mut ready: Vec<(f32, Entity)> = Vec::new();
     let mut pending = 0usize;
+    let mut near = 0usize;
     let mut built = 0usize;
     let mut oldest: Option<Instant> = None;
     for (entity, mut pc) in state.get_mut(world).iter_mut() {
         pending += 1;
+        near += usize::from(gates_load(pc.bounds.as_ref(), focus, radius));
         if let Some(task) = pc.task.as_mut() {
             if let Some(collider) = block_on(future::poll_once(task)) {
                 pc.task = None;
@@ -207,7 +289,11 @@ pub(super) fn finish_colliders(
         if pc.built.is_some() {
             built += 1;
             if ready.len() < READY_SCAN_CAP {
-                ready.push(entity);
+                let d2 = match (pc.bounds.as_ref(), focus) {
+                    (Some(b), Some(f)) => bounds_d2(b, f),
+                    _ => 0.0,
+                };
+                ready.push((d2, entity));
             }
         } else {
             oldest = Some(oldest.map_or(pc.since, |o| o.min(pc.since)));
@@ -216,7 +302,7 @@ pub(super) fn finish_colliders(
     let unpaced = world
         .get_resource::<crate::terrain_stream::ViewFocus>()
         .is_some_and(|f| !f.paced);
-    drain_report(clock, pending, built, oldest, unpaced, t0);
+    drain_report(clock, pending, near, built, oldest, unpaced, t0);
     // The queue depth, unflushed welds included: the loading screen and the settle release wait
     // on it, so no body is released onto geometry without its collider. An overcount only delays.
     let weld_backlog = world
@@ -224,7 +310,10 @@ pub(super) fn finish_colliders(
         .map_or(0, |w| w.unflushed());
     if let Some(mut progress) = world.get_resource_mut::<crate::terrain_stream::WorldLoadProgress>()
     {
-        progress.colliders_pending = pending + weld_backlog;
+        // MONKEY (loadfix): the gate counts the near ones only; the weld backlog is small and not
+        // localised per accumulator, so it counts whole. `colliders_total` is for the log.
+        progress.colliders_pending = near + weld_backlog;
+        progress.colliders_total = pending + weld_backlog;
     }
     if ready.is_empty() {
         // `get_`: the unit tests run without the perf layer.
@@ -247,7 +336,9 @@ pub(super) fn finish_colliders(
         |b| b.0,
     );
     let deadline = Instant::now() + budget;
-    for entity in ready {
+    // MONKEY (loadfix): nearest first, so the cover's gate drains before the far tail.
+    ready.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, entity) in ready {
         // The entity may have streamed out while its collider was building.
         let Ok(mut entity_mut) = world.get_entity_mut(entity) else {
             continue;
@@ -289,6 +380,7 @@ pub(super) fn finish_colliders(
 fn drain_report(
     clock: &mut DrainClock,
     pending: usize,
+    near: usize,
     built: usize,
     oldest: Option<Instant>,
     unpaced: bool,
@@ -348,9 +440,10 @@ fn drain_report(
     {
         clock.last_log = Some(now);
         info!(
-            "colliders: {} pending - {} building, {} built awaiting attach, oldest build {:.1}s, \
+            "colliders: {} pending ({} near the focus) - {} building, {} built awaiting attach, oldest build {:.1}s, \
              {} built since the burst began",
             pending,
+            near,
             pending - built,
             built,
             oldest.map_or(0.0, |o| now.duration_since(o).as_secs_f32()),
@@ -951,5 +1044,80 @@ mod tests {
             assert!(app.world().entity(*e).contains::<RigidBody>());
             assert!(!app.world().entity(*e).contains::<PendingCollider>());
         }
+    }
+
+    // MONKEY (loadfix): the load gate counts only colliders near the focus.
+
+    #[test]
+    fn gate_radius_parses_default_override_and_all() {
+        assert_eq!(parse_gate_radius(None), Some(200.0));
+        assert_eq!(parse_gate_radius(Some("")), Some(200.0));
+        assert_eq!(parse_gate_radius(Some("350")), Some(350.0));
+        assert_eq!(parse_gate_radius(Some("0")), None);
+        assert_eq!(parse_gate_radius(Some("all")), None);
+        assert_eq!(parse_gate_radius(Some("ALL")), None);
+        assert_eq!(parse_gate_radius(Some("junk")), Some(200.0));
+    }
+
+    #[test]
+    fn near_gates_far_does_not_all_gates_everything() {
+        let f = Some(Vec3::new(100.0, 70.0, 8900.0));
+        let near = [90.0, 8880.0, 120.0, 8895.0];
+        let far = [5000.0, 8800.0, 5100.0, 8950.0];
+        // A city-sized hull whose origin is far but whose bounds hold the focus.
+        let around = [-2000.0, 7000.0, 3000.0, 9500.0];
+        assert!(
+            gates_load(Some(&near), f, Some(200.0)),
+            "a near pending blocks"
+        );
+        assert!(
+            !gates_load(Some(&far), f, Some(200.0)),
+            "a far pending does not"
+        );
+        assert!(
+            gates_load(Some(&around), f, Some(200.0)),
+            "bounds holding the focus block"
+        );
+        assert!(
+            gates_load(Some(&far), f, Some(6000.0)),
+            "a bigger radius reaches it"
+        );
+        assert!(gates_load(Some(&far), f, None), "all = the old behaviour");
+        assert!(
+            gates_load(Some(&far), None, Some(200.0)),
+            "no focus gates everything"
+        );
+        assert!(gates_load(None, f, Some(200.0)), "unknown bounds gate");
+        assert_eq!(
+            xz_bounds(&[Vec3::new(1.0, 5.0, -2.0), Vec3::new(-3.0, 0.0, 4.0)]),
+            Some([-3.0, -2.0, 1.0, 4.0])
+        );
+        assert_eq!(xz_bounds(&[]), None);
+    }
+
+    #[test]
+    fn progress_counts_near_for_the_gate_and_all_for_the_log() {
+        let mut app = test_app();
+        app.init_resource::<crate::terrain_stream::WorldLoadProgress>();
+        // wow (-8900, -100, 70) is bevy (100, 70, 8900).
+        app.insert_resource(crate::terrain_stream::ViewFocus::body(
+            [-8900.0, -100.0, 70.0],
+            false,
+        ));
+        let (verts, tris) = grid(4);
+        let spawn_at = |app: &mut App, at: Vec3| {
+            let moved: Vec<Vec3> = verts.iter().map(|v| *v + at).collect();
+            app.world_mut()
+                .spawn(PendingCollider::build(moved, tris.clone(), None, true));
+        };
+        spawn_at(&mut app, Vec3::new(110.0, 70.0, 8890.0));
+        spawn_at(&mut app, Vec3::new(5000.0, 70.0, 8900.0));
+        spawn_at(&mut app, Vec3::new(-4000.0, 70.0, 9000.0));
+        app.world_mut().run_system_once(finish_colliders).unwrap();
+        let p = app
+            .world()
+            .resource::<crate::terrain_stream::WorldLoadProgress>();
+        assert_eq!(p.colliders_total, 3);
+        assert_eq!(p.colliders_pending, 1, "only the near one gates the load");
     }
 }

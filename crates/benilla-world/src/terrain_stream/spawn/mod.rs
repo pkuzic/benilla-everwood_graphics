@@ -37,8 +37,7 @@ use benilla_assets::m2_url;
 use benilla_assets::materials::WowModelMaterial;
 
 use super::collider::{
-    build_collider_task, doodad_bodies_disabled, doodad_hulls_bare, placement_collider_data,
-    PendingCollider,
+    doodad_bodies_disabled, doodad_hulls_bare, placement_collider_data, PendingCollider,
 };
 use super::merge::{MergeSite, StaticMerge};
 use super::weld::{hull_weld_disabled, HullWelds};
@@ -297,8 +296,9 @@ pub(super) fn spawn_loaded_placements(
                         if hull_weld_disabled() {
                             ents.push(
                                 commands
-                                    .spawn(PendingCollider::new(
-                                        build_collider_task(verts, tris),
+                                    .spawn(PendingCollider::build(
+                                        verts,
+                                        tris,
                                         None,
                                         !doodad_hulls_bare(),
                                     ))
@@ -607,30 +607,24 @@ pub(super) fn spawn_loaded_placements(
                     if let Some((verts, tris)) =
                         placement_collider_data(m.collision.as_ref(), &p.transform)
                     {
-                        ents.push(
-                            commands
-                                .spawn((
-                                    PendingCollider::new(
-                                        build_collider_task(verts, tris),
-                                        Some(walk_layers()),
-                                        true,
-                                    ),
-                                    // The walk faces take the selection ring (floors, steps).
-                                    GroundDecalSurface,
-                                    // Clamps the mouse pick. The reference's occluder faces are
-                                    // MOPY reject-mask 0x84; the walk bake (0x04) is the nearest.
-                                    PickOccluder,
-                                ))
-                                .id(),
-                        );
+                        let walk = commands.spawn((
+                            PendingCollider::build(verts, tris, Some(walk_layers()), true),
+                            // The walk faces take the selection ring (floors, steps).
+                            GroundDecalSurface,
+                            // Clamps the mouse pick. The reference's occluder faces are
+                            // MOPY reject-mask 0x84; the walk bake (0x04) is the nearest.
+                            PickOccluder,
+                        ));
+                        ents.push(walk.id());
                     }
                     if let Some((verts, tris)) =
                         placement_collider_data(m.collision_camera.as_ref(), &p.transform)
                     {
                         ents.push(
                             commands
-                                .spawn(PendingCollider::new(
-                                    build_collider_task(verts, tris),
+                                .spawn(PendingCollider::build(
+                                    verts,
+                                    tris,
                                     Some(camera_layers()),
                                     true,
                                 ))
@@ -915,8 +909,9 @@ pub(super) fn spawn_loaded_placements(
                 if hull_weld_disabled() {
                     ents.push(
                         commands
-                            .spawn(PendingCollider::new(
-                                build_collider_task(verts, tris),
+                            .spawn(PendingCollider::build(
+                                verts,
+                                tris,
                                 None,
                                 !doodad_hulls_bare(),
                             ))

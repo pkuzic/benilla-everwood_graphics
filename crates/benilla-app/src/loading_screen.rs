@@ -785,13 +785,14 @@ fn drive_loading_screen(
                 screen.last_wait_log = now;
                 info!(
                     "loading screen: waiting {:.1}s — {}/{} resident, {} placements pending, \
-                     {} colliders pending, {} merges pending, awaiting_snap={}, \
+                     {} near / {} total colliders pending, {} merges pending, awaiting_snap={}, \
                      awaiting_arrival={}, settling={}, warm={}, ui_pending={}",
                     now - screen.active_since,
                     progress.ready,
                     progress.total,
                     progress.placements_pending,
                     progress.colliders_pending,
+                    progress.colliders_total.max(progress.colliders_pending),
                     progress.merge_pending,
                     screen.awaiting_snap,
                     screen.awaiting_arrival,

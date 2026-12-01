@@ -471,8 +471,11 @@ pub struct WorldLoadProgress {
     /// The focus tile and its 8 neighbours are up with every placement they reference; consumers
     /// read [`Self::presentable`], which adds the backlogs.
     pub scene_ready: bool,
-    /// Outstanding collider attaches, from `finish_colliders`.
+    /// Outstanding collider attaches that gate the load, from `finish_colliders`: those within the
+    /// gate radius of the focus (MONKEY loadfix, `WOW_COLLIDER_GATE_YD`) plus the weld backlog.
     pub colliders_pending: usize,
+    /// Every outstanding collider attach, far ones included; for the log only.
+    pub colliders_total: usize,
     /// Unflushed static-merge accumulators (`WOW_STATIC_MERGE`), holes the reveal must not show.
     pub merge_pending: usize,
     /// Focus-neighbourhood placements not yet spawned.
@@ -618,6 +621,15 @@ impl ViewFocus {
             }
         }
         current.unwrap_or(0)
+    }
+
+    /// The followed point when it is known without a camera (a body or the entry row), wow coords.
+    pub(crate) fn known_pos(&self) -> Option<[f32; 3]> {
+        match (self.body, self.attached, self.entry) {
+            (Some(p), true, _) => Some(p),
+            (None, _, Some((_, p))) => Some(p),
+            _ => None,
+        }
     }
 
     /// The body's position, which the area authority measures from, never the camera's.
@@ -1308,7 +1320,7 @@ fn spawn_streamed_tiles(
         if let Some((verts, tris)) = collider_data {
             // Terrain takes the selection ring and clamps the pick (the reference's world trace).
             tile_ent.insert((
-                PendingCollider::new(build_collider_task(verts, tris), None, true),
+                PendingCollider::build(verts, tris, None, true),
                 GroundDecalSurface,
                 PickOccluder,
             ));
@@ -1316,8 +1328,9 @@ fn spawn_streamed_tiles(
         tile.entity = Some(tile_ent.id());
         tile.wall = wall_data.map(|(verts, tris)| {
             commands
-                .spawn(PendingCollider::new(
-                    build_collider_task(verts, tris),
+                .spawn(PendingCollider::build(
+                    verts,
+                    tris,
                     Some(walk_layers()),
                     true,
                 ))

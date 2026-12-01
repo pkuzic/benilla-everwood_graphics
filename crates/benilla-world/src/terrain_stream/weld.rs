@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 
-use super::collider::{build_collider_task, doodad_hulls_bare, PendingCollider};
+use super::collider::{doodad_hulls_bare, PendingCollider};
 use crate::interact::WorldObject;
 use crate::model_render::ModelKind;
 
@@ -165,7 +165,7 @@ fn spawn_weld(commands: &mut Commands, acc: &mut WeldAcc) -> Entity {
     let tris = std::mem::take(&mut acc.tris);
     commands
         .spawn((
-            PendingCollider::new(build_collider_task(verts, tris), None, !doodad_hulls_bare()),
+            PendingCollider::build(verts, tris, None, !doodad_hulls_bare()),
             WorldObject {
                 kind: ModelKind::Doodad,
                 label: "hull-weld".into(),
