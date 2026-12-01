@@ -40,6 +40,9 @@ const EMBER_MAX: usize = 90;
 const EMBER_HALF: f32 = 30.0;
 const DUST_MAX: usize = 450;
 const DUST_HALF: f32 = 36.0;
+/// MONKEY (bugweather): a falling leaf's half-extent range, yd.
+const LEAF_SIZE_MIN: f32 = 0.11;
+const LEAF_SIZE_MAX: f32 = 0.17;
 const LEAF_MAX: usize = 240;
 // MONKEY (weather 4): the box a leaf lives in; it leaves the pool when it drifts out, never wraps
 // (a leaf belongs under its tree). Wider than the tree scan, so a far tree's leaves still show.
@@ -561,7 +564,8 @@ fn simulate_ambient(
                 .normalize_or(Vec3::X);
                 l.spin = rand_range(rng, 2.0, 5.0) * if rand01(rng) < 0.5 { -1.0 } else { 1.0 };
                 l.yaw = rand_range(rng, 0.0, std::f32::consts::TAU);
-                l.size = rand_range(rng, 0.22, 0.34);
+                // MONKEY (bugweather): half the earlier 0.22..0.34 (players: leaves were huge).
+                l.size = rand_range(rng, LEAF_SIZE_MIN, LEAF_SIZE_MAX);
                 l.age = 0.0;
                 l.landed = None;
                 let tree_color = t
@@ -1165,6 +1169,11 @@ pub(super) fn register(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leaves_are_half_the_old_size() {
+        // The old range was 0.22..0.34 half-extent; players called it huge.
+        assert!(LEAF_SIZE_MAX <= 0.17 + 1e-6 && LEAF_SIZE_MIN >= 0.11 - 1e-6);
+    }
 
     #[test]
     fn wrap_keeps_points_in_the_box() {

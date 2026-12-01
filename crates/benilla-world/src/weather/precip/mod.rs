@@ -182,7 +182,7 @@ pub(super) struct WeatherIndoors(bool);
 
 /// Resolves [`WeatherIndoors`] from the portal pass's [`CameraInteriorClaim`] this frame.
 fn gate_weather_indoors(claim: Res<CameraInteriorClaim>, mut indoors: ResMut<WeatherIndoors>) {
-    indoors.0 = claim.0.is_some_and(|c| !c.exterior_visible);
+    indoors.0 = crate::wmo_portal::camera_hides_weather(&claim);
 }
 
 /// Deviation: xorshift32 to [0, 1) instead of the reference's lagged-table generator, because
@@ -474,6 +474,8 @@ fn push_precip(
     precip: Option<Res<Precip>>,
     assets: Option<Res<PrecipAssets>>,
     indoors: Res<WeatherIndoors>,
+    // MONKEY (bugweather): nothing falls through the water onto an eye that is under it.
+    eye_liquid: crate::liquid::EyeLiquid,
     lighting: Res<WowLighting>,
     wind: Res<WeatherWind>,
     weather: Res<WeatherState>,
@@ -486,7 +488,7 @@ fn push_precip(
     let (Some(precip), Some(assets)) = (precip, assets) else {
         return;
     };
-    if indoors.0 {
+    if indoors.0 || eye_liquid.submersion().any() {
         return;
     }
     let Ok((cam_entity, cam_tf, camera, proj)) = cam.single() else {
@@ -694,7 +696,13 @@ fn gate_lens_rain(
     } else {
         weather.density_for(WeatherKind::Rain) * open
     };
-    let k = 1.0 - (-time.delta_secs() / 0.6).exp();
+    // MONKEY (bugweather): diving clears the lens at once (the 0.6 s ease left drops on the
+    // underwater view); a roof edge still fades.
+    let k = if eye_liquid.submersion().any() {
+        1.0
+    } else {
+        1.0 - (-time.delta_secs() / 0.6).exp()
+    };
     let next = weather.lens_rain + (target - weather.lens_rain) * k;
     let next = if next < 1e-3 && target == 0.0 { 0.0 } else { next };
     if next != weather.lens_rain {

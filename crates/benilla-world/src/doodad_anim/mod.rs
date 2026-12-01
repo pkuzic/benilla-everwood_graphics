@@ -1362,6 +1362,7 @@ mod tests {
                 group: 0,
             },
             exterior_visible: false,
+            indoor_group: true,
         })));
 
         // Looking straight at both hosts, 20 yd out and well inside the wall.

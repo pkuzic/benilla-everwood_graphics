@@ -324,7 +324,7 @@ fn update_ambient(
         }
         _ => false,
     };
-    state.indoors = claim.0.is_some_and(|c| !c.exterior_visible);
+    state.indoors = crate::wmo_portal::camera_hides_weather(&claim);
     state.density_gain = weather.density_gain();
 
     let h = (world_time.minute_f / 60.0).rem_euclid(24.0);

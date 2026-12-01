@@ -59,6 +59,8 @@ const EXTERIOR: u32 = 0x8;
 /// takes the exterior leg on `MOGI & 0x48`, the zone-text bit on `0x8` alone. Stormwind's streets
 /// (115 of 306 groups) and Orgrimmar's valleys are `0x40` without `0x8`.
 const EXTERIOR_LIT: u32 = 0x40;
+/// MONKEY (bugweather): the WMO group flag `INDOOR` (MOGP `0x2000`), the one stock lights a room by.
+const INDOOR_GROUP: u32 = 0x2000;
 
 /// Eye-on-portal-plane band (yd): an eye this close to a portal's plane and inside its polygon gets
 /// the full-screen rect (`0x6b46f0`, `|d| <= 0.01` at `0x8029d0`). The side test still runs: the
@@ -242,9 +244,17 @@ pub struct InteriorClaim {
     /// A group with any of `0x148` is in the placement's PVS: the weather flag `[0xca80c4]`
     /// (`0x6b42d9`), so rain shows through a doorway the camera can see.
     pub(crate) exterior_visible: bool,
+    /// MONKEY (bugweather): the camera's group carries the INDOOR flag (`0x2000`).
+    pub(crate) indoor_group: bool,
 }
 
 impl InteriorClaim {
+    /// MONKEY (bugweather): weather (precipitation, ground fog, leaves) is hidden: the camera's
+    /// group is flagged INDOOR (an open door or window in view no longer lets it in), or, for an
+    /// unflagged claimed group, no exterior group is in view (the reference's weather flag).
+    pub fn hides_weather(&self) -> bool {
+        self.indoor_group || !self.exterior_visible
+    }
     /// MONKEY (cine grade): read-only view of `exterior_visible` for the app's post grade.
     pub fn exterior_visible(&self) -> bool {
         self.exterior_visible
@@ -443,6 +453,10 @@ pub(crate) fn compute_wmo_pvs(
                             .iter()
                             .zip(&inst.visible)
                             .any(|(n, v)| *v && n.flags & 0x148 != 0),
+                        indoor_group: model
+                            .group_nav
+                            .get(gi)
+                            .is_some_and(|n| n.flags & INDOOR_GROUP != 0),
                     });
                     // The exterior windows are the claiming placement's alone: the reference floods
                     // the containing map object (`[0xc7b748]`) and defers that flood's windows,
@@ -1504,5 +1518,41 @@ mod tests {
             doodad_groups: Default::default(),
             convex_volume: Vec::new(),
         }
+    }
+}
+
+
+/// MONKEY (bugweather): is weather hidden for this camera claim: no claim is open sky.
+pub fn camera_hides_weather(claim: &CameraInteriorClaim) -> bool {
+    claim.0.is_some_and(|c| c.hides_weather())
+}
+
+#[cfg(test)]
+mod bugweather_tests {
+    use super::*;
+
+    fn claim(exterior_visible: bool, indoor_group: bool) -> CameraInteriorClaim {
+        CameraInteriorClaim(Some(InteriorClaim {
+            room: WmoRoom { instance: Entity::PLACEHOLDER, group: 0 },
+            exterior_visible,
+            indoor_group,
+        }))
+    }
+
+    #[test]
+    fn outdoors_shows_weather() {
+        assert!(!camera_hides_weather(&CameraInteriorClaim(None)));
+    }
+
+    #[test]
+    fn indoor_group_hides_weather_even_with_an_open_door_in_view() {
+        assert!(camera_hides_weather(&claim(true, true)));
+        assert!(camera_hides_weather(&claim(false, true)));
+    }
+
+    #[test]
+    fn unflagged_claim_follows_the_reference_exterior_flag() {
+        assert!(camera_hides_weather(&claim(false, false)));
+        assert!(!camera_hides_weather(&claim(true, false)));
     }
 }
