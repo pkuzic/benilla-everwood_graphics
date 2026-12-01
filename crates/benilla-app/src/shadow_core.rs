@@ -792,43 +792,26 @@ pub(crate) fn collect_entity_geometry(
     let mut palette_slots: Vec<(u16, Option<usize>)> = Vec::new();
     let mut palette_store: Vec<Vec<Mat4>> = Vec::new();
     for (entity, pick, part, global, rig_part, occluder, _material, aabb) in parts.iter() {
-        if !casts_realtime_shadow(part.kind, part.blend, want_creatures, want_environment) {
-            continue;
-        }
-        // The content half of the visibility law (toggles, far clip, distance fade, material
-        // alpha) — NOT `InheritedVisibility`, which folds camera-orientation verdicts a shadow
-        // caster must ignore (a tree behind the camera still blocks the sun).
-        if !occluder.0 {
-            rejected += 1;
-            continue;
-        }
-        let reach = match part.kind {
-            ModelKind::Creature | ModelKind::GameObject => creature_reach,
-            ModelKind::Doodad | ModelKind::Wmo => doodad_reach,
-        };
-        let anchor = global.map(GlobalTransform::translation).or_else(|| {
-            rig_part
-                .and_then(|rig_part| rigs.get(rig_part.0).ok())
-                .and_then(|rig| palettes.slot_origin(rig.slot))
-        });
-        let Some(anchor) = anchor else { continue };
-        // MONKEY (B035 shadow pop): a WMO/doodad part's anchor is its PLACEMENT origin (one point
-        // for a whole city), so reach is measured to its transformed bound instead — the same
-        // law the retained lane uses ([`benilla_world::static_gx::caster_in_reach`]). Creatures
-        // and unbounded parts keep the anchor test.
-        let in_reach = match (part.kind, global, aabb, rig_part) {
-            (ModelKind::Doodad | ModelKind::Wmo, Some(global), Some(aabb), None) => {
-                benilla_world::static_gx::caster_in_reach(
-                    &global.compute_transform(),
-                    Some(aabb),
-                    light_position,
-                    reach,
-                )
+        match admit_part(
+            part,
+            global,
+            rig_part,
+            occluder,
+            aabb,
+            rigs,
+            palettes,
+            want_creatures,
+            want_environment,
+            light_position,
+            creature_reach,
+            doodad_reach,
+        ) {
+            Admit::Skip => continue,
+            Admit::Rejected => {
+                rejected += 1;
+                continue;
             }
-            _ => anchor.distance_squared(light_position) <= reach * reach,
-        };
-        if !in_reach {
-            continue;
+            Admit::Admitted => {}
         }
         admitted += 1;
         if fast {
@@ -909,6 +892,177 @@ pub(crate) fn collect_entity_geometry(
         run_skin_jobs(&jobs, &palette_store, &mut positions[skin_start..]);
     }
     (admitted, rejected)
+}
+
+/// MONKEY (farres, perf step 3 A3): one part's verdict for an entity caster gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admit {
+    /// Not this lane's kind, no anchor, or out of reach: not counted.
+    Skip,
+    /// Its content half of the visibility law hides it (counted as occluder-rejected).
+    Rejected,
+    Admitted,
+}
+
+/// The admission law [`collect_entity_geometry`] applies to each part, shared with
+/// [`entity_geometry_key`] so the fingerprint and the gather can never disagree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_part(
+    part: &ModelPart,
+    global: Option<&GlobalTransform>,
+    rig_part: Option<&RigPart>,
+    occluder: &ShadowOccluder,
+    aabb: Option<&bevy::camera::primitives::Aabb>,
+    rigs: &Query<&RigSkin>,
+    palettes: &RigPalettes,
+    want_creatures: bool,
+    want_environment: bool,
+    light_position: Vec3,
+    creature_reach: f32,
+    doodad_reach: f32,
+) -> Admit {
+    if !casts_realtime_shadow(part.kind, part.blend, want_creatures, want_environment) {
+        return Admit::Skip;
+    }
+    // The content half of the visibility law (toggles, far clip, distance fade, material
+    // alpha) — NOT `InheritedVisibility`, which folds camera-orientation verdicts a shadow
+    // caster must ignore (a tree behind the camera still blocks the sun).
+    if !occluder.0 {
+        return Admit::Rejected;
+    }
+    let reach = match part.kind {
+        ModelKind::Creature | ModelKind::GameObject => creature_reach,
+        ModelKind::Doodad | ModelKind::Wmo => doodad_reach,
+    };
+    let anchor = global.map(GlobalTransform::translation).or_else(|| {
+        rig_part
+            .and_then(|rig_part| rigs.get(rig_part.0).ok())
+            .and_then(|rig| palettes.slot_origin(rig.slot))
+    });
+    let Some(anchor) = anchor else {
+        return Admit::Skip;
+    };
+    // MONKEY (B035 shadow pop): a WMO/doodad part's anchor is its PLACEMENT origin (one point
+    // for a whole city), so reach is measured to its transformed bound instead — the same
+    // law the retained lane uses ([`benilla_world::static_gx::caster_in_reach`]). Creatures
+    // and unbounded parts keep the anchor test.
+    let in_reach = match (part.kind, global, aabb, rig_part) {
+        (ModelKind::Doodad | ModelKind::Wmo, Some(global), Some(aabb), None) => {
+            benilla_world::static_gx::caster_in_reach(
+                &global.compute_transform(),
+                Some(aabb),
+                light_position,
+                reach,
+            )
+        }
+        _ => anchor.distance_squared(light_position) <= reach * reach,
+    };
+    if !in_reach {
+        return Admit::Skip;
+    }
+    Admit::Admitted
+}
+
+/// MONKEY (farres, perf step 3 A3): a fingerprint of what [`collect_entity_geometry`] would build
+/// for these arguments: every admitted part's entity, mesh data and placement. `None` when an
+/// admitted part is rig-skinned (its pose moves every frame, so the gather must run). The world
+/// lane's environment caster rebuilds only when this changes, which skips the vertex transform
+/// AND the `Mesh` asset rewrite (re-extraction, GPU upload, material re-specialisation) on every
+/// standing frame. `WOW_PERF_SHADOW_FPRINT=0` restores the unconditional rebuild.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn entity_geometry_key(
+    parts: &Query<
+        (
+            Entity,
+            &PickMesh,
+            &ModelPart,
+            Option<&GlobalTransform>,
+            Option<&RigPart>,
+            &ShadowOccluder,
+            Option<&MeshMaterial3d<WowModelMaterial>>,
+            Option<&bevy::camera::primitives::Aabb>,
+        ),
+        Without<BillboardCard>,
+    >,
+    rigs: &Query<&RigSkin>,
+    palettes: &RigPalettes,
+    want_creatures: bool,
+    want_environment: bool,
+    light_position: Vec3,
+    creature_reach: f32,
+    doodad_reach: f32,
+) -> Option<u64> {
+    let mut key = GeometryKey::default();
+    for (entity, pick, part, global, rig_part, occluder, _material, aabb) in parts.iter() {
+        let verdict = admit_part(
+            part,
+            global,
+            rig_part,
+            occluder,
+            aabb,
+            rigs,
+            palettes,
+            want_creatures,
+            want_environment,
+            light_position,
+            creature_reach,
+            doodad_reach,
+        );
+        if verdict != Admit::Admitted {
+            continue;
+        }
+        if rig_part.is_some() {
+            return None;
+        }
+        key.part(
+            entity,
+            std::sync::Arc::as_ptr(&pick.0) as usize,
+            global.map(GlobalTransform::affine),
+        );
+    }
+    Some(key.finish())
+}
+
+/// MONKEY (farres): the order-sensitive running hash behind [`entity_geometry_key`] (query order
+/// is stable while membership is, and a membership change changes the key either way).
+#[derive(Default)]
+pub(crate) struct GeometryKey {
+    h: u64,
+    n: u64,
+}
+
+impl GeometryKey {
+    fn mix(&mut self, v: u64) {
+        // FNV-1a over 64-bit words, cheap and good enough for change detection.
+        self.h = (self.h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    pub(crate) fn part(&mut self, entity: Entity, mesh: usize, xf: Option<bevy::math::Affine3A>) {
+        if self.n == 0 {
+            self.h = 0xcbf2_9ce4_8422_2325;
+        }
+        self.n += 1;
+        self.mix(entity.to_bits());
+        self.mix(mesh as u64);
+        match xf {
+            Some(xf) => {
+                for c in xf.to_cols_array() {
+                    self.mix(u64::from(c.to_bits()));
+                }
+            }
+            None => self.mix(u64::MAX),
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u64 {
+        self.h ^ self.n.rotate_left(32)
+    }
+}
+
+/// MONKEY (farres, perf step 3 A3): `WOW_PERF_SHADOW_FPRINT` (default on), read once.
+pub(crate) fn shadow_fingerprint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| benilla_world::perf_switch::enabled("WOW_PERF_SHADOW_FPRINT"))
 }
 
 /// MONKEY (perf 1115): `WOW_PERF_SHADOW_SKIN=0` restores the inline per-part skinning.
@@ -1298,5 +1452,35 @@ mod tests {
         assert_eq!(clamp_shadow_map_size(1400), 1024, "1400 < 1448");
         assert!(SHADOW_MAP_SIZES.iter().all(|s| s.is_power_of_two()));
         assert!(SHADOW_MAP_SIZES.contains(&DEFAULT_SHADOW_MAP_SIZE));
+    }
+}
+
+#[cfg(test)]
+mod farres_key_tests {
+    use super::GeometryKey;
+    use bevy::math::{Affine3A, Vec3};
+    use bevy::prelude::Entity;
+
+    fn key(parts: &[(u32, usize, Option<Affine3A>)]) -> u64 {
+        let mut k = GeometryKey::default();
+        for &(e, mesh, xf) in parts {
+            k.part(Entity::from_raw_u32(e).unwrap(), mesh, xf);
+        }
+        k.finish()
+    }
+
+    /// MONKEY (farres, perf step 3 A3): the env caster's fingerprint is stable for the same set
+    /// and moves on any membership, mesh or placement change, so a skipped rebuild is never stale.
+    #[test]
+    fn the_caster_key_moves_on_every_input_and_only_then() {
+        let at = |x: f32| Some(Affine3A::from_translation(Vec3::new(x, 0.0, 0.0)));
+        let base = [(1, 0x100, at(1.0)), (2, 0x200, at(2.0))];
+        assert_eq!(key(&base), key(&base));
+        assert_ne!(key(&base), key(&base[..1]), "a part left");
+        assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (3, 0x200, at(2.0))]), "entity");
+        assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (2, 0x300, at(2.0))]), "mesh");
+        assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (2, 0x200, at(2.5))]), "moved");
+        assert_ne!(key(&base), key(&[(1, 0x100, at(1.0)), (2, 0x200, None)]), "lost its transform");
+        assert_ne!(key(&[]), key(&base[..1]), "empty differs from one part");
     }
 }

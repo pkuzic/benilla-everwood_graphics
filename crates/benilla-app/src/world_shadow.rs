@@ -41,9 +41,10 @@ use benilla_world::terrain_stream::{
 };
 
 use crate::shadow_core::{
-    collect_entity_geometry, empty_cutout_mesh, empty_shadow_mesh, restore_mesh_buffers,
-    shadow_trace, spawn_solid_caster, take_mesh_buffers, RebuildRate, ShadowCaster, ShadowDemand,
-    ShadowFrame, ShadowSet, PLAYER_SHADOW_LAYER, STATIC_REBUILD_STEP,
+    collect_entity_geometry, empty_cutout_mesh, empty_shadow_mesh, entity_geometry_key,
+    restore_mesh_buffers, shadow_fingerprint, shadow_trace, spawn_solid_caster, take_mesh_buffers,
+    RebuildRate, ShadowCaster, ShadowDemand, ShadowFrame, ShadowSet, PLAYER_SHADOW_LAYER,
+    STATIC_REBUILD_STEP,
 };
 use crate::video::VideoConfig;
 
@@ -158,6 +159,9 @@ pub(crate) struct WorldLane {
     /// MONKEY (sun shadow perf): the `worldShadowRate` cadence gate on the ENVIRONMENT caster only.
     /// The static solid + cutout casters keep their own, much coarser cadence (16 yd camera drift).
     env_rate: RebuildRate,
+    /// MONKEY (farres, perf step 3 A3): the environment caster's [`entity_geometry_key`] at its
+    /// last rebuild; a due rebuild with the same key leaves the mesh asset untouched.
+    env_key: Option<u64>,
 }
 
 // MONKEY (followups): `refresh_streamed_shadows` decides when streamed geometry needs a fresh map.
@@ -232,6 +236,7 @@ fn update_world_shadows(
         lane.env_mesh = Some(mesh);
         // A brand-new caster is an EMPTY mesh; make sure this frame fills it.
         lane.env_rate.reset();
+        lane.env_key = None;
     }
     // MONKEY (sun shadow perf): the `worldShadowRate` gate — the world lane's twin of the character
     // lane's. Only THIS caster is paced: the static solid + cutout casters below already rebuild on
@@ -245,6 +250,27 @@ fn update_world_shadows(
     let env_due = lane
         .env_rate
         .due(time.elapsed_secs(), video.world_shadow_rate);
+    // MONKEY (farres, perf step 3 A3): a due rebuild whose admitted set, meshes and placements
+    // are unchanged would write the same triangles; skip it (and the asset rewrite it triggers).
+    let env_due = env_due && {
+        let key = shadow_fingerprint()
+            .then(|| {
+                entity_geometry_key(
+                    &parts,
+                    &rigs,
+                    &palettes,
+                    false,
+                    true,
+                    frame.light_position,
+                    frame.entity_reach,
+                    frame.tall_reach,
+                )
+            })
+            .flatten();
+        let fresh = key.is_none() || key != lane.env_key;
+        lane.env_key = key;
+        fresh
+    };
     if let Some(handle) = lane.env_mesh.clone().filter(|_| env_due) {
         if let Some(mesh) = meshes.get_mut(&handle) {
             let (mut positions, mut indices) = take_mesh_buffers(mesh);
