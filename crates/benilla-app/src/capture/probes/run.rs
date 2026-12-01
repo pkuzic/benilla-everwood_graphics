@@ -47,6 +47,8 @@ fn park_mode() -> Park {
     }
 }
 
+static PROBE_ENV: std::sync::OnceLock<(bool, Park)> = std::sync::OnceLock::new();
+
 fn keep_probe_window_on_top(
     mut windows: Query<&mut Window, With<bevy::window::PrimaryWindow>>,
     monitors: Query<&bevy::window::Monitor>,
@@ -55,8 +57,10 @@ fn keep_probe_window_on_top(
     let Ok(mut w) = windows.single_mut() else {
         return;
     };
-    let no_pixel = benilla_world::bgwin::no_pixel_run();
-    let mode = park_mode();
+    // MONKEY (perf P1): the env never changes after startup; scanning the whole process
+    // environment every frame cost ~0.12 ms, so read it once.
+    let (no_pixel, mode) =
+        *PROBE_ENV.get_or_init(|| (benilla_world::bgwin::no_pixel_run(), park_mode()));
     // A pixel run is always pinned; a no-pixel run only in `Corner`, the others dodge by position.
     let want_top = !no_pixel || mode == Park::Corner;
     let level = if want_top {
