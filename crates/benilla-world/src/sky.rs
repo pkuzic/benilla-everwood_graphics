@@ -82,6 +82,10 @@ pub struct SkyExt {
     /// strength (0 = none, the shader skips it) ([`crate::weather::LightningGlow`]).
     #[uniform(100)]
     pub(crate) flash: Vec4,
+    /// MONKEY (rainbow): the bow after rain, `xyz` the antisolar direction, `w` its strength
+    /// (0 = none, the shader skips it) ([`crate::weather::Rainbow`]).
+    #[uniform(100)]
+    pub(crate) bow: Vec4,
     /// MONKEY (polish): the shared sky clock ([`crate::sky_fx::SkyClockBuffer`]), outside the
     /// uniform so the clock never rewrites the material.
     #[storage(101, read_only, buffer)]
@@ -252,6 +256,7 @@ fn setup_sky(
             mf_fog_d: Vec4::ZERO,
             aurora: Vec4::ZERO, // MONKEY (ambient)
             flash: Vec4::ZERO,  // MONKEY (weather 4)
+            bow: Vec4::ZERO,    // MONKEY (rainbow)
             clock: clock.0.clone(),
         },
     });
@@ -324,6 +329,8 @@ fn update_sky_colors(
     ambient: Option<Res<crate::ambient::AmbientState>>,
     // MONKEY (weather 4): the lightning's cloud glow.
     glow_in: Option<Res<crate::weather::LightningGlow>>,
+    // MONKEY (rainbow): the bow after rain.
+    bow_in: Option<Res<crate::weather::Rainbow>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<Sky>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
     // MONKEY (ambient): `WOW_AMBIENT_DUMP`'s 1 s timer.
@@ -374,11 +381,15 @@ fn update_sky_colors(
     let flash = glow_in
         .as_deref()
         .map_or(Vec4::ZERO, crate::weather::LightningGlow::uniform);
+    let bow = bow_in
+        .as_deref()
+        .map_or(Vec4::ZERO, crate::weather::Rainbow::uniform);
     benilla_assets::write_gated(
         &mut materials,
         &handle.0,
         |m| {
-            m.extension.flash != flash
+            m.extension.bow != bow
+                || m.extension.flash != flash
                 || m.extension.aurora != aurora
                 || m.extension.fx != fx
                 || m.extension.sun != sun_v
@@ -410,6 +421,7 @@ fn update_sky_colors(
             m.extension.mf_fog_d = mf_fog[2];
             m.extension.aurora = aurora;
             m.extension.flash = flash;
+            m.extension.bow = bow;
         },
     );
     // MONKEY (ambient): what the dome actually holds after the gated write.

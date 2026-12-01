@@ -20,6 +20,8 @@ mod snow; // MONKEY (blizzard): the snow visibility curve, blizzard factor and g
 mod storm; // MONKEY (storms): sandstorm + thunderstorm factors, storm winds, lightning
 mod bolt; // MONKEY (weather 4): the visible lightning bolt and the cloud glow
 pub use bolt::LightningGlow;
+mod rainbow; // MONKEY (rainbow): a bow after rain, opposite the sun
+pub use rainbow::Rainbow;
 pub mod shelter; // MONKEY (rainshelter): the rain-occlusion height map the wet lane reads
 mod wetness; // MONKEY (wet): surface wetness + the rain-ripple clock -> MonkeyFrame wet0
 pub use wetness::{RainSurfaces, Wetness};
@@ -500,6 +502,7 @@ impl Plugin for WeatherPlugin {
             );
         precip::register(app);
         bolt::register(app); // MONKEY (weather 4)
+        rainbow::register(app); // MONKEY (rainbow)
         wetness::register(app); // MONKEY (wet)
         shelter::register(app); // MONKEY (rainshelter)
     }

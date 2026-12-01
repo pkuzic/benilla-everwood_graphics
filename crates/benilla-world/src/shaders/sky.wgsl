@@ -36,6 +36,8 @@ struct SkyColors {
     aurora: vec4<f32>,
     // MONKEY (weather 4): xyz = direction to the lightning glow, w = strength (0 = none).
     flash: vec4<f32>,
+    // MONKEY (rainbow): xyz = direction to the antisolar point, w = strength (0 = none).
+    bow: vec4<f32>,
 };
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> sky: SkyColors;
 // MONKEY (polish): x = the sky clock (s, wrapped at a day), written per frame outside the material.
@@ -140,6 +142,41 @@ fn lightning_sky(dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.6, 0.66, 1.0) * k * (wash + broad * 0.5 + heart * 0.55);
 }
 
+// MONKEY (rainbow): the bow around the antisolar point `bow.xyz` at strength `bow.w`. `rgb` is the
+// light to add (primary 40.6-42.5 deg red outside, secondary 50-53.6 deg reversed and fainter, the
+// brighter sky inside the primary); `a` multiplies the sky for the darker Alexander band between.
+fn rainbow_spectrum(t: f32) -> vec3<f32> {
+    // t 0 = violet .. 1 = red, a soft hue ramp with a touch of white (the sun disc blurs the bands).
+    let h = (1.0 - clamp(t, 0.0, 1.0)) * 0.78;
+    let rgb = clamp(abs(fract(vec3<f32>(h) + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0,
+        vec3<f32>(0.0), vec3<f32>(1.0));
+    return mix(rgb, vec3<f32>(1.0), 0.2);
+}
+
+fn rainbow_light(dir: vec3<f32>, bow: vec4<f32>) -> vec4<f32> {
+    let k = bow.w;
+    if (k <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let th = degrees(acos(clamp(dot(dir, normalize(bow.xyz)), -1.0, 1.0)));
+    if (th < 18.0 || th > 58.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    // The bow stands on the ground and thins where the rain curtain is patchy.
+    let ground = smoothstep(-0.01, 0.06, dir.y);
+    let patchy = 0.7 + 0.3 * sin(dir.x * 3.1 + dir.z * 2.3 + dir.y * 5.0);
+    let t1 = (th - 40.6) / 1.9;
+    let w1 = smoothstep(-0.2, 0.2, t1) * (1.0 - smoothstep(0.8, 1.2, t1));
+    let t2 = (53.6 - th) / 3.6;
+    let w2 = smoothstep(-0.2, 0.2, t2) * (1.0 - smoothstep(0.8, 1.2, t2));
+    let inside = smoothstep(22.0, 40.0, th) * (1.0 - smoothstep(40.2, 41.0, th));
+    let rgb = rainbow_spectrum(t1) * w1 * 0.5 + rainbow_spectrum(t2) * w2 * 0.16
+        + vec3<f32>(inside * 0.07);
+    let dark = smoothstep(42.4, 43.4, th) * (1.0 - smoothstep(49.2, 50.2, th));
+    let g = k * ground;
+    return vec4<f32>(rgb * g * patchy, 1.0 - 0.1 * dark * g);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let dir = normalize(in.world_position.xyz - view.world_position.xyz);
@@ -220,6 +257,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         // MONKEY (weather 4): the lightning glow.
         lin += sky_fx::srgb_to_linear(min(lightning_sky(dir), vec3<f32>(1.0)));
+        // MONKEY (rainbow): the bow after rain, over the gradient and under the clouds.
+        let bow = rainbow_light(dir, sky.bow);
+        lin = lin * bow.a + sky_fx::srgb_to_linear(min(bow.rgb, vec3<f32>(1.0)));
         let night = sky.fx.z;
         // The pixel's size in star-grid units; derivatives stay in uniform control flow.
         let px = length(fwidth(dir)) * sky_fx::STAR_GRID * 0.5;
@@ -250,5 +290,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // band was replaced by the (less lifted) fog colour and read as a hard dark band under the
     // lit sky during a flash. Thinned a little below the horizon.
     let glow_w = mix(0.6, 1.0, smoothstep(-0.1, 0.05, dir.y));
-    return vec4<f32>(min(rgb + lightning_sky(dir) * glow_w, vec3<f32>(1.0)), 1.0);
+    // MONKEY (rainbow): the bow, after the fog horizon like the glow.
+    let bow = rainbow_light(dir, sky.bow);
+    return vec4<f32>(min(rgb * bow.a + bow.rgb + lightning_sky(dir) * glow_w, vec3<f32>(1.0)), 1.0);
 }
