@@ -273,17 +273,20 @@ fn leaf_target(zone: u32, day: f64) -> (f32, LeafPalette) {
     (base * (0.6 + 0.4 * roll(day_id, zone, 6)), palette)
 }
 
-/// The aurora target and the night's seed: ~60 % of nights in the three cold zones.
+/// The aurora target and the night's seed: ~60 % of nights in the three cold zones; MONKEY
+/// (aurora everywhere): a rare one, 5 % of nights and fainter, in every other zone.
 fn aurora_target(zone: u32, day: f64, h: f32) -> (f32, f32) {
-    if !matches!(zone, WINTERSPRING | DUN_MOROGH | ALTERAC_MOUNTAINS) {
+    if zone == 0 {
         return (0.0, 0.0);
     }
+    let cold = matches!(zone, WINTERSPRING | DUN_MOROGH | ALTERAC_MOUNTAINS);
+    let (chance, lo, span) = if cold { (0.6, 0.6, 0.4) } else { (0.05, 0.35, 0.3) };
     let (_, night_id) = day_ids(day);
     let seed = roll(night_id, zone, 8);
-    if roll(night_id, zone, 7) >= 0.6 {
+    if roll(night_id, zone, 7) >= chance {
         return (0.0, seed);
     }
-    let amp = 0.6 + 0.4 * roll(night_id, zone, 9);
+    let amp = lo + span * roll(night_id, zone, 9);
     (amp * aurora_window(h), seed)
 }
 
@@ -471,7 +474,11 @@ mod tests {
 
     #[test]
     fn aurora_only_in_cold_zones_at_night() {
-        assert_eq!(aurora_target(DUSKWOOD, 5.95, 23.0).0, 0.0);
+        // MONKEY (aurora everywhere): elsewhere ~5 % of nights, fainter.
+        let rare = (0..2000).filter(|n| aurora_target(DUSKWOOD, *n as f64 + 0.5 + 11.0 / 24.0, 23.0).0 > 0.0).count();
+        assert!((40..=160).contains(&rare), "{rare} of 2000 nights");
+        assert!((0..2000).all(|n| aurora_target(DUSKWOOD, n as f64 + 0.5 + 11.0 / 24.0, 23.0).0 <= 0.65));
+        assert_eq!(aurora_target(DUSKWOOD, 5.95, 12.0).0, 0.0);
         let n = (0..100)
             .find(|n| roll(*n, WINTERSPRING, 7) < 0.6)
             .unwrap() as f64;
