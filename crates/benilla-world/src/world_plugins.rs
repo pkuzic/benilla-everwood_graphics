@@ -141,11 +141,23 @@ impl PluginGroup for WorldPlugins {
 /// The engine's bare settings, after `PhysicsPlugins`: [`SubstepCount`] overwrites its default.
 struct WorldFoundation;
 
+/// MONKEY (r19 F4): avian's collider-tree optimization runs in place. Avian joins its
+/// optimization tasks in the same physics step; with no contact solver to overlap, that only
+/// clones the BVH and waits behind streamed trimesh builds on the shared async pool (a 317 ms
+/// stall in Naxxramas). Its adaptive optimization stays.
+fn monkey_query_tree_optimization() -> avian3d::collider_tree::ColliderTreeOptimization {
+    avian3d::collider_tree::ColliderTreeOptimization {
+        use_async_tasks: false,
+        ..default()
+    }
+}
+
 impl Plugin for WorldFoundation {
     fn build(&self, app: &mut App) {
         // One solver substep, not avian's 6: with no dynamic bodies, kinematic motion is exact at
         // any count. Revisit when a dynamic body enters the world.
         app.insert_resource(SubstepCount(1))
+            .insert_resource(monkey_query_tree_optimization())
             // WoW's 19.29 yd/s² gravity for avian's 9.81; a feel knob, not a fidelity target.
             .insert_resource(Gravity(Vec3::NEG_Y * 19.291_105))
             // The view distance (`farclip`), one source for the far wall and the per-object cull.

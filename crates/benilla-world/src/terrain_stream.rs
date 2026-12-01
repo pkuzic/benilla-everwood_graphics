@@ -335,7 +335,7 @@ pub(crate) struct Placements {
     pending_spawns: usize,
     /// The placements not yet latched collidable, which the residency publish looks at each frame
     /// and drops once ready; every register and respawn site adds to it.
-    unsettled: bevy::platform::collections::HashSet<u32>,
+    unsettled: bevy::platform::collections::HashSet<PlacementKey>,
     /// MONKEY (farres): the spawner left a near half this frame; the ring rescans at once.
     far_fresh: bool,
     /// MONKEY (perf P1): bumped whenever the SET of spawned WMO placements can have
@@ -1673,7 +1673,7 @@ fn register_doodad(
         },
     );
     placements.pending_spawns += 1;
-    placements.unsettled.insert(d.unique_id);
+    placements.unsettled.insert(u64::from(d.unique_id));
 }
 
 /// Register one WMO placement, or bump its refcount; a 1.12 WMO placement has no scale.
@@ -1710,7 +1710,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
         },
     );
     placements.pending_spawns += 1;
-    placements.unsettled.insert(w.unique_id);
+    placements.unsettled.insert(monkey_wmo_placement_key(w.unique_id));
 }
 
 /// Drop every streamed tile and the placements they reference, on a cross-map teleport or on
@@ -2428,7 +2428,10 @@ mod straddler_tests {
         };
         register_wmo(&mut placements, &server, &w);
         assert!(placements.unsettled.contains(&7), "the doodad");
-        assert!(placements.unsettled.contains(&9), "the building");
+        assert!(
+            placements.unsettled.contains(&monkey_wmo_placement_key(9)),
+            "the building"
+        );
         placements.unsettled.clear();
         register_doodad(&mut placements, &server, &d, (3, 5));
         assert!(placements.unsettled.is_empty(), "a second referrer");

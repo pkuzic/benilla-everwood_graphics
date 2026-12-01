@@ -108,9 +108,6 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("doodad_anim::register_tint", "record"),
     ("doodad_anim::scene_clocked", "record"),
     ("doodad_anim::spawn_anim_host", "record"),
-    // MONKEY (s50 gates): the ordering anchor of the exterior-cull pass; an app-side pass that hides
-    // world parts must run inside / after it exactly as the world's own liquid pass does.
-    ("exterior_cull::ExteriorCullSet", "s50 gates"),
     ("ffx_glow::FfxBackdrop", "record"),
     ("ffx_glow::FfxGlow", "record"),
     ("ffx_glow::FfxSwitches", "record"),
@@ -316,7 +313,10 @@ const SORTED_LEAKS: &[(&str, &str)] = &[
 // MONKEY (sync 1108): measured on this merge (upstream's own was 111); the added leaks are the
 // graphics programme's types (shadows, lights, fog, water) that benilla-app names across the
 // benilla-world line.
-const LEAK_CEILING: usize = 178;
+// MONKEY (open port): measured on the merge with upstream 010f9e49b plus the ported graphics/perf
+// options (weather kind and blizzard switch, perf cull/occlusion/zone-fog setters and lane switch,
+// atmosphere and translucency settings, water foam kinds, the creature anim hold): 190.
+const LEAK_CEILING: usize = 190;
 
 /// How far under [`LEAK_CEILING`] the count may sit before the test asks for the ceiling to be
 /// lowered: one closure does not fail the gate, a whole stage of work cannot go unrecorded.

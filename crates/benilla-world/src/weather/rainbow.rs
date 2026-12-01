@@ -161,7 +161,13 @@ pub(super) fn register(app: &mut App) {
     })
     .init_resource::<RainMemory>()
     .init_resource::<Rainbow>()
-    .add_systems(Update, update_rainbow.after(WeatherTick));
+    // Joins the consume set: it reads the resolved `WowLighting`.
+    .add_systems(
+        Update,
+        update_rainbow
+            .after(WeatherTick)
+            .in_set(crate::lighting::LightingConsumeSet),
+    );
 }
 
 #[cfg(test)]

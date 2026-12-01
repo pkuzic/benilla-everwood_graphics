@@ -296,7 +296,11 @@ impl Plugin for WorldBackdropPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderScale>()
             .init_resource::<benilla_world::ffx_glow::Upscaler>() // MONKEY (perf 1115)
-            .add_systems(Update, sync_upscaler_scale) // MONKEY (perf 1115)
+            // MONKEY (perf 1115): after the VM pass, whose drain writes `RenderScale`.
+            .add_systems(
+                Update,
+                sync_upscaler_scale.after_ignore_deferred(crate::vm_pass::VmPass::End),
+            )
             .add_systems(Startup, setup_backdrop)
             .add_systems(
                 Update,

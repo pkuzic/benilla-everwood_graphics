@@ -1224,6 +1224,7 @@ mod retire_tests {
                 unique_id: 54418,
                 doodad_set: 2,
                 name_set: 0,
+                bounds: [[0.0; 3], [1.0; 3]],
             };
             {
                 let mut pl = app.world_mut().resource_mut::<Placements>();

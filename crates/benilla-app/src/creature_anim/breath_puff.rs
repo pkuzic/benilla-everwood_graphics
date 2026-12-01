@@ -458,7 +458,7 @@ pub(super) fn register(app: &mut App) {
                 .chain()
                 // This frame's pose for the mouth point, and before the `$BTH` handler reads the
                 // owned set (it runs in the driver chain).
-                .after(super::DriveAnimations)
+                .after(super::drive_animations)
                 .before(super::fire_breath),
         );
 }

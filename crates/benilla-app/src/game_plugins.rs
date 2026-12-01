@@ -956,7 +956,12 @@ pub(crate) mod schedule_tests {
     /// `rig_anim::compose`. NOT YET RE-MEASURED after merging upstream 1108: the ceiling below is
     /// upstream's own; raise it by exactly our pairs, read off the merged tree's test run.
     // MONKEY (sync 1108): measured on this merge (upstream's own was 370).
-    const POST_UPDATE_CEILING: usize = 478;
+    // MONKEY (open port): measured on the merge with upstream 010f9e49b plus the ported weather and
+    // water: 529. The new pairs are the lightning bolt, the precipitation and the floating leaves
+    // (`weather::bolt::push_bolt`, `weather::precip::push_precip`, `liquid::leaves::push_leaves`):
+    // appends to the per-frame `EffectQuads` buffer like every other pusher, and frame-late reads of
+    // `GlobalTransform` and `ResolvedPointLights` that correct themselves the next frame.
+    const POST_UPDATE_CEILING: usize = 529;
 
     const POST_UPDATE_SLACK: usize = 20;
     /// The actionable pairs in `Update`: conflicting access, no declared order, and nothing
@@ -1024,7 +1029,9 @@ pub(crate) mod schedule_tests {
     /// merged tree's test run.
     // MONKEY (sync 1108): measured on this merge (upstream's own was 1_467); the extra pairs are
     // the graphics programme's systems against shared state, listed by `WOW_AMBIGUITY_DUMP=1`.
-    const UPDATE_ACTIONABLE_CEILING: usize = 1_592;
+    // MONKEY (open port): measured on the merge with upstream 010f9e49b plus the ported
+    // graphics/perf systems (weather, water, far residency, perf lanes): 1_657.
+    const UPDATE_ACTIONABLE_CEILING: usize = 1_657;
 
     const UPDATE_ACTIONABLE_SLACK: usize = 40;
 

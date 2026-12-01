@@ -244,7 +244,8 @@ pub(super) fn publish_terrain_residency(
                 let root = p.spawned && !building(&p.entities[..root_n]);
                 let props = p.spawned
                     && p.doodads.iter().all(|d| d.spawned)
-                    && !welds.welding_prop(*uid)
+                    // The welds key a WMO by its MODF uid, the low half of the placement key.
+                    && !welds.welding_prop(*uid as u32)
                     && !building(&p.entities[root_n..]);
                 if !root {
                     next.unready_roots.push(b);
@@ -510,6 +511,7 @@ mod tests {
             owner: (0, 0),
             map_box: Some([[0.0, 0.0, 0.0], [10.0, 10.0, 5.0]]),
             chunks: Vec::new(),
+            far: None,
         }
     }
 
@@ -520,6 +522,7 @@ mod tests {
             groups: std::sync::Arc::from([0u16].as_slice()),
             light: PropLight::Exterior,
             spawned,
+            far: None,
         }
     }
 

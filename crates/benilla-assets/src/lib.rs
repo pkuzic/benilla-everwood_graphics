@@ -402,11 +402,26 @@ pub(crate) fn strip_sampler_marker(path: &str) -> Option<String> {
     parse_marker(path).map(|m| format!("{}.{}", m.base, m.ext))
 }
 
+/// MONKEY (mpq bytes): synchronous reads of the `mpq://` patch chain (the asset source's own
+/// reader), for the rare main-thread read that cannot wait for an asset load (the weather
+/// particles' texture palettes). Present once [`register_mpq_source`] ran.
+#[derive(Resource, Clone)]
+pub struct MonkeyMpqBytes(MpqAssetReader);
+
+impl MonkeyMpqBytes {
+    /// The bytes of the archive file `internal` (`\` or `/`), `None` when absent / unreadable.
+    pub fn read(&self, internal: &str) -> Option<Vec<u8>> {
+        self.0.read_bytes(Path::new(&internal.replace('\\', "/"))).ok()
+    }
+}
+
 /// Register the `mpq://` source on `app`, backed by the patch chain at `data_dir`, and the
 /// `mpq-loose://` source over the install's loose files and the same chain. Call it before
 /// `AssetPlugin` builds (before `DefaultPlugins`), which reads the sources.
 pub fn register_mpq_source(app: &mut App, data_dir: &Path) -> Result<()> {
     let reader = MpqAssetReader::open(data_dir)?;
+    // MONKEY (mpq bytes): the same chain, readable synchronously from a system.
+    app.insert_resource(MonkeyMpqBytes(reader.clone()));
     let loose = LooseAssetReader {
         mpq: reader.clone(),
         loose: LooseFiles::install(),

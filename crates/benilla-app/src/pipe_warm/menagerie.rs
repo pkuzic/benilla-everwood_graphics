@@ -914,6 +914,8 @@ mod tests {
         //   and a player enabling the row later hits the cache, not a live compile.
         // - GFX (volumetric light) VolLightPipeline (`volumetric_light`): the same contract, its
         //   march/blur/composite keys warmed for every 3-D view every frame.
+        // - MONKEY (weather) SnowPipeline (`post::snow_overlay`): the same contract, its one
+        //   target-format key specialised for every `Camera3d` view every frame, snow or not.
         let exempt = ["UiGammaPipeline"];
         let own_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let warm_src = std::fs::read_to_string(own_src.join("pipe_warm/mod.rs")).unwrap()
