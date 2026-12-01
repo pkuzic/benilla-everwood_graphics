@@ -863,7 +863,10 @@ impl Plugin for EntitiesPlugin {
                 spell_fx::budget_spell_lights,
             )
                 .chain()
-                .after(EntityVisualsSet),
+                .after(EntityVisualsSet)
+                // MONKEY (farres-nobarrier): after the carried-light room claim, the other
+                // `WorldPointLight` writer (it stamps the room, the envelope the intensity).
+                .after_ignore_deferred(carried_light::claim_carried_light_rooms),
         )
         // The aura CharProc layer (`crate::aura_visual`), after the steady-state alpha writers so
         // its override lands, before the self feather, which folds the aura factor in itself.

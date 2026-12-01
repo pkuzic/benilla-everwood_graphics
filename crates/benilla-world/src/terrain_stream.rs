@@ -745,8 +745,8 @@ impl Plugin for TerrainPlugin {
                     attach_inner_colliders,
                     furnish_tile_cells,
                     spawn_loaded_placements,
-                    // MONKEY (farres, perf step 3 A1): realise / drop far doodads' near halves.
-                    spawn::far::update_far_residency.run_if(spawn::far::enabled),
+                    // MONKEY (farres-nobarrier): the far residency is registered beside the chain,
+                    // below, between the spawn and the welds.
                     flush_hull_welds,
                     flush_static_merge,
                     sync_interior_volumes,
@@ -756,6 +756,24 @@ impl Plugin for TerrainPlugin {
                     .in_set(WorldStage::Stream)
                     // No world, and no chain, until a character is in one.
                     .run_if(crate::schedule::world_is_live),
+            )
+            // MONKEY (farres, perf step 3 A1): realise / drop far doodads' near halves.
+            // MONKEY (farres-nobarrier): beside the stream chain, its edges ignoring the deferred
+            // buffers. In the chain it put a barrier before the welds (the 47th sync point), yet
+            // what it spawns is the NEAR half (entity parts, emitters, lights), which neither the
+            // welds nor the static merge read (both are the far half, spawned with the placement);
+            // its commands apply at the next barrier downstream.
+            .add_systems(
+                Update,
+                spawn::far::update_far_residency
+                    .run_if(spawn::far::enabled)
+                    .in_set(WorldStage::Stream)
+                    .run_if(crate::schedule::world_is_live)
+                    .after_ignore_deferred(spawn_loaded_placements)
+                    .before_ignore_deferred(flush_hull_welds)
+                    // MONKEY (wallfix3): reads the camera's `GlobalTransform`, which
+                    // `publish_camera_pose` writes this frame (`CameraPoseSet`).
+                    .after_ignore_deferred(crate::view::CameraPoseSet),
             )
             // `WOW_BLOB_VIS=1`: the blob-visibility dump.
             .add_systems(
